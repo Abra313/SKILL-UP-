@@ -4,8 +4,8 @@ if (!currentUser) return;
 const supabaseClient = window.skillUpSupabase;
 const LEARNER_ID = currentUser.id;
 const COURSE_INSTRUCTOR = "Skill Up Hub Team";
-const COURSE_ACCESS_PRICE_NGN = 5000;
-const ALL_COURSES_PRICE_NGN = 25000;
+const COURSE_ACCESS_PRICE_USD = 5000;
+const ALL_COURSES_PRICE_USD = 25000;
 const learnerContent = document.querySelector("#learner-content");
 const learnerSidebar = document.querySelector("#learner-sidebar");
 const learnerModal = document.querySelector("#learner-modal-layer");
@@ -32,6 +32,7 @@ const initialLearnerState = () => ({
   enrollments: [],
   enrollmentRequests: [],
   progress: {},
+  dropboxBookmarks: [],
   activities: [],
   sessions: [],
   questions: [],
@@ -40,7 +41,6 @@ const initialLearnerState = () => ({
   jobs: [],
   resources: [],
   savedJobs: [],
-  cart: [],
   announcementsRead: false,
   profileHistory: [],
   messageSentAt: null
@@ -57,6 +57,7 @@ const securityCenter = {
   preferences: { ...defaultPrivacyPreferences },
   requests: [],
   factors: [],
+  factorsLoaded: false,
   session: null,
   loaded: false,
   loading: false,
@@ -75,6 +76,7 @@ const referralCenter = {
   promise: null
 };
 let securityLoadPromise = null;
+let mfaFactorsLoadPromise = null;
 
 function escapeLearner(value) {
   return String(value ?? "").replace(/[&<>"']/g, (character) => ({
@@ -97,11 +99,21 @@ function readLearnerState(source, publicWorkspace) {
   const defaults = initialLearnerState();
   source ||= defaults;
   const loaded = Object.fromEntries(Object.keys(defaults).map((key) => [key, source[key] ?? defaults[key]]));
+  loaded.enrollments = Array.isArray(loaded.enrollments)
+    ? loaded.enrollments.filter((enrollment) =>
+      enrollment && typeof enrollment.courseId === "string"
+    )
+    : [];
+  loaded.dropboxBookmarks = Array.isArray(loaded.dropboxBookmarks)
+    ? loaded.dropboxBookmarks.filter((bookmark) =>
+      bookmark && typeof bookmark.courseId === "string" && typeof bookmark.lessonId === "string"
+    )
+    : [];
   const publishedCourses = (publicWorkspace?.courses || [])
     .filter((course) => course.status === "Published")
     .map((course) => ({
       ...window.skillUpCourseUtils.normalizeCourse(course),
-      price: COURSE_ACCESS_PRICE_NGN,
+      price: 0,
       instructor: COURSE_INSTRUCTOR
     }));
   loaded.courses = publicWorkspace?.catalogInitialized
@@ -110,7 +122,7 @@ function readLearnerState(source, publicWorkspace) {
       ? publishedCourses
       : (window.skillUpAICourses || []).map((course) => ({
         ...window.skillUpCourseUtils.normalizeCourse(course),
-        price: 5000,
+      price: 0,
         instructor: COURSE_INSTRUCTOR,
         status: "Published",
         enrolled: 0,
@@ -169,6 +181,15 @@ let courseCategory = "All";
 let billingCourseId = "";
 let certificateFocus = "";
 let previousModalFocus = null;
+const dropboxLessonsByCourse = new Map();
+const dropboxProgressByCourse = new Map();
+const dropboxLessonErrors = new Map();
+const dropboxLessonPromises = new Map();
+const selectedDropboxLessonByCourse = new Map();
+const dropboxContentByLesson = new Map();
+const dropboxContentErrors = new Map();
+const dropboxContentPromises = new Map();
+let dropboxProgressTimer = null;
 
 let persistedLearnerState = JSON.parse(JSON.stringify(learnerState));
 async function saveLearnerState(mutator, message) {
@@ -201,7 +222,17 @@ function notify(message, type = "success") {
 }
 
 function learnerMoney(amount) {
-  return new Intl.NumberFormat("en-NG", { style: "currency", currency: "NGN", maximumFractionDigits: 0 }).format(Number(amount) || 0);
+  return learnerMoneyInCurrency(amount, "NGN");
+}
+
+function learnerMoneyInCurrency(amount, currency) {
+  const value = Number(amount) || 0;
+  const safeCurrency = currency === "USD" ? "USD" : "NGN";
+  return new Intl.NumberFormat(safeCurrency === "USD" ? "en-US" : "en-NG", {
+    style: "currency",
+    currency: safeCurrency,
+    maximumFractionDigits: Number.isInteger(value) ? 0 : 2
+  }).format(value);
 }
 
 function learnerDate(value) {
@@ -231,9 +262,29 @@ function ownsCourse(id) {
     access.course_id === id && access.status === "active"
   );
 }
+function hasDropboxPreviewEnrollment(id) {
+  return learnerState.enrollments.some((enrollment) =>
+    enrollment.courseId === id && enrollment.accessType === "preview"
+  );
+}
+function introductionFirst(items, getTitle = (item) => item.title) {
+  return items
+    .map((item, index) => ({ item, index }))
+    .sort((left, right) => {
+      const leftIsIntroduction = /^introduction(?:\b|$)/i.test(String(getTitle(left.item) || "").trim());
+      const rightIsIntroduction = /^introduction(?:\b|$)/i.test(String(getTitle(right.item) || "").trim());
+      return Number(rightIsIntroduction) - Number(leftIsIntroduction) || left.index - right.index;
+    })
+    .map(({ item }) => item);
+}
 function progressPercent(id) {
   const course = getCourse(id);
   if (!course) return 0;
+  const dropboxLessons = dropboxLessonsByCourse.get(id)?.modules.flatMap((module) => module.lessons) || [];
+  if (dropboxLessons.length) {
+    const saved = new Map((dropboxProgressByCourse.get(id) || []).map((item) => [item.lesson_id, item]));
+    return Math.min(100, Math.round(dropboxLessons.filter((lesson) => saved.get(lesson.id)?.is_completed).length / dropboxLessons.length * 100));
+  }
   const count = (course.modules || "").split("\n").filter(Boolean).length || 1;
   const state = getProgress(id);
   return state.completed ? 100 : Math.min(99, Math.round((state.completedLessons.length / count) * 100));
@@ -242,10 +293,34 @@ function enrolledCourses() {
   const courseIds = new Set(courseAccess
     .filter((access) => access.status === "active")
     .map((access) => access.course_id));
-  return [...courseIds].map(getCourse).filter(Boolean);
+  const hasActiveBundle = courseBundleAccess?.status === "active";
+  if (hasActiveBundle) {
+    learnerState.courses
+      .filter((course) => course.status === "Published")
+      .forEach((course) => courseIds.add(course.id));
+  }
+  learnerState.enrollments
+    .filter((enrollment) => enrollment.accessType === "preview")
+    .map((enrollment) => getCourse(enrollment.courseId))
+    .filter((course) => course?.status === "Published" && isDropboxCourse(course.id))
+    .forEach((course) => courseIds.add(course.id));
+  return [...courseIds]
+    .map(getCourse)
+    .filter((course) => course?.status === "Published");
 }
-function completedCourses() { return enrolledCourses().filter((course) => getProgress(course.id).completed); }
-function activeCourses() { return enrolledCourses().filter((course) => !getProgress(course.id).completed); }
+function isCourseComplete(id) {
+  if (isDropboxCourse(id) && dropboxLessonsByCourse.has(id)) {
+    const lessons = allDropboxLessons(id);
+    return lessons.length > 0 && lessons.every((lesson) =>
+      (dropboxProgressByCourse.get(id) || []).some((saved) =>
+        saved.lesson_id === lesson.id && saved.is_completed
+      )
+    );
+  }
+  return getProgress(id).completed;
+}
+function completedCourses() { return enrolledCourses().filter((course) => isCourseComplete(course.id)); }
+function activeCourses() { return enrolledCourses().filter((course) => !isCourseComplete(course.id)); }
 function selectedOrFirstOwned() { return getCourse(certificateFocus) || activeCourses()[0] || enrolledCourses()[0]; }
 
 function pageHeading(title, description, actions = "") {
@@ -281,9 +356,24 @@ function renderDashboard() {
   const active = activeCourses();
   const completed = completedCourses();
   const allOwned = enrolledCourses();
+  const pendingDropboxCourses = allOwned.filter((course) =>
+    isDropboxCourse(course.id) &&
+    !dropboxLessonsByCourse.has(course.id) &&
+    !dropboxLessonPromises.has(course.id) &&
+    !dropboxLessonErrors.has(course.id)
+  );
+  if (pendingDropboxCourses.length) {
+    window.setTimeout(() => {
+      if (activeLearnerView !== "dashboard") return;
+      pendingDropboxCourses.forEach((course) => void loadDropboxLessons(course.id, false, false));
+    }, 0);
+  }
   const overall = allOwned.length ? Math.round(allOwned.reduce((sum, course) => sum + progressPercent(course.id), 0) / allOwned.length) : 0;
   const activities = learnerState.activities.slice(0, 5).map((item) => `<div class="activity-row"><span class="activity-icon ${escapeLearner(item.tone)}">${escapeLearner(item.icon)}</span><div class="activity-copy"><strong>${escapeLearner(item.title)}</strong><small>${escapeLearner(item.detail)}</small></div><span class="activity-time">${learnerRelativeDate(item.date)}</span></div>`).join("");
-  const courseRows = [...active].sort((a, b) => (getProgress(b.id).lastLesson || 0) - (getProgress(a.id).lastLesson || 0)).slice(0, 3).map((course) => `<div class="continue-item"><div class="continue-image"><img src="${escapeLearner(course.thumbnail)}" alt="" loading="lazy"></div><div class="continue-copy"><strong>${escapeLearner(course.title)}</strong><small>By ${escapeLearner(course.instructor)} · ${progressPercent(course.id)}% complete</small><div class="progress-track"><span style="width:${progressPercent(course.id)}%"></span></div></div><button class="learner-button learner-button-soft continue-button" data-action="open-learning-course" data-id="${escapeLearner(course.id)}">Access course</button></div>`).join("");
+  const courseRows = [...active].sort((a, b) => (getProgress(b.id).lastLesson || 0) - (getProgress(a.id).lastLesson || 0)).slice(0, 3).map((course) => {
+    const previewOnly = isDropboxCourse(course.id) && !ownsCourse(course.id) && hasDropboxPreviewEnrollment(course.id);
+    return `<div class="continue-item"><div class="continue-image"><img src="${escapeLearner(course.thumbnail)}" alt="" loading="lazy"></div><div class="continue-copy"><strong>${escapeLearner(course.title)}</strong><small>By ${escapeLearner(course.instructor)} · ${progressPercent(course.id)}% complete${previewOnly ? " · Free preview" : ""}</small><div class="progress-track"><span style="width:${progressPercent(course.id)}%"></span></div></div><button class="learner-button learner-button-soft continue-button" data-action="open-learning-course" data-id="${escapeLearner(course.id)}">${previewOnly ? "Continue preview" : "Access course"}</button></div>`;
+  }).join("");
   const announcements = learnerState.announcements.slice(0, 2).map((item) => `<div class="announcement-row"><span class="activity-icon ${escapeLearner(item.tone)}">✳</span><div><strong>${escapeLearner(item.title)}</strong><p>${escapeLearner(item.body)}</p></div></div>`).join("");
   const mentorshipProgram = learnerState.mentorshipProgram;
   const mentorshipCard = mentorshipProgram ? `<section class="mentorship-feature" aria-label="Mentorship programme"><img class="mentorship-feature-flyer" src="${escapeLearner(mentorshipProgram.flyer)}" alt="${escapeLearner(mentorshipProgram.title)} flyer"><div class="mentorship-feature-copy"><span class="learner-kicker">MENTORSHIP PROGRAMME</span><h2>${escapeLearner(mentorshipProgram.title)}</h2>${mentorshipProgram.description ? `<p>${escapeLearner(mentorshipProgram.description)}</p>` : ""}</div><a class="learner-button learner-button-primary mentorship-feature-join" href="${escapeLearner(mentorshipProgram.joinLink)}" target="_blank" rel="noopener noreferrer">JOIN NOW</a></section>` : "";
@@ -296,7 +386,7 @@ function renderDashboard() {
       <article class="learner-stat"><div class="learner-stat-top"><span>Completed courses</span><span class="learner-stat-icon violet">✦</span></div><strong>${completed.length}</strong><small>${completed.filter((course) => getProgress(course.id).certificateId).length} certificate${completed.filter((course) => getProgress(course.id).certificateId).length === 1 ? "" : "s"} earned</small></article>
       <article class="learner-stat"><div class="learner-stat-top"><span>Overall progress</span><span class="learner-stat-icon amber">↗</span></div><strong>${overall}%</strong><small>Across your enrolled courses</small></article>
     </div>
-    ${panel("Continue learning", "Pick up where you left off", `<div class="continue-list">${courseRows || empty("Your learning space is ready.", "Explore courses and purchase one to begin.")}</div>`, `<button class="learner-link-button" data-view="learning">View all →</button>`)}
+    ${panel("Continue learning", "Pick up where you left off", `<div class="continue-list">${courseRows || empty("Your learning space is ready.", "Explore courses and watch a first video for free.")}</div>`, `<button class="learner-link-button" data-view="learning">View all →</button>`)}
     <div class="learner-grid">
       ${panel("Recent activity", "A little progress adds up", `<div class="activity-list">${activities || empty("Your activity will appear here.")}</div>`)}
       ${panel("New announcements", "Updates for your learning journey", `<div class="activity-list">${announcements || empty("You're all caught up.")}</div>`, `<button class="learner-link-button" data-action="announcements">See all →</button>`)}
@@ -306,10 +396,15 @@ function renderDashboard() {
 
 function catalogCard(course) {
   const objectives = (course.objectives || "").split(/\r?\n/).map((item) => item.trim()).filter(Boolean);
-  const modules = (course.modules || "").split(/\r?\n/).map((item) => item.trim()).filter(Boolean);
+  const modules = introductionFirst((course.modules || "").split(/\r?\n/).map((item) => item.trim()).filter(Boolean), (module) => module);
   const intro = course.introduction || course.description || "Course introduction coming soon.";
   const outline = `<details class="catalog-preview"><summary>Preview syllabus <span>${objectives.length} objectives · ${modules.length} modules</span></summary><div class="catalog-preview-content"><h4>Learning objectives</h4>${objectives.length ? `<ul>${objectives.map((item) => `<li>${escapeLearner(item)}</li>`).join("")}</ul>` : `<p>Learning objectives coming soon.</p>`}<h4>Course modules</h4>${modules.length ? `<ol>${modules.map((item) => `<li>${escapeLearner(item)}</li>`).join("")}</ol>` : `<p>Course modules coming soon.</p>`}</div></details>`;
-  return `<article class="catalog-card"><div class="catalog-image"><img src="${escapeLearner(course.thumbnail)}" alt="" loading="lazy"><span class="catalog-category">${escapeLearner(course.category)}</span></div><div class="catalog-body"><div class="catalog-meta"><span>${escapeLearner(course.level || "All levels")}</span><span class="catalog-rating">✦ 4.9</span></div><h3>${escapeLearner(course.title)}</h3><p>${escapeLearner(course.description)}</p><div class="catalog-introduction"><strong>Introduction</strong><p>${escapeLearner(intro)}</p></div>${outline}<div class="catalog-meta"><span>${escapeLearner(course.instructor)}</span><span>${escapeLearner(course.duration || "Self-paced")}</span></div><div class="catalog-actions"><button class="learner-link-button" data-action="course-details" data-id="${escapeLearner(course.id)}">Course details</button>${button(ownsCourse(course.id) ? "Continue learning" : "Start free module 1", "open-learning-course", course.id, "primary")}</div></div></article>`;
+  const courseAction = ownsCourse(course.id)
+    ? button("Continue learning", "open-learning-course", course.id, "primary")
+    : isDropboxCourse(course.id)
+      ? button("Watch first video free", "open-learning-course", course.id, "primary")
+      : button("Start free module 1", "open-learning-course", course.id, "primary");
+  return `<article class="catalog-card"><div class="catalog-image"><img src="${escapeLearner(course.thumbnail)}" alt="" loading="lazy"><span class="catalog-category">${escapeLearner(course.category)}</span></div><div class="catalog-body"><div class="catalog-meta"><span>${escapeLearner(course.level || "All levels")}</span><span class="catalog-rating">✦ 4.9</span></div><h3>${escapeLearner(course.title)}</h3><p>${escapeLearner(course.description)}</p><div class="catalog-introduction"><strong>Introduction</strong><p>${escapeLearner(intro)}</p></div>${outline}<div class="catalog-meta"><span>${escapeLearner(course.instructor)}</span><span>${escapeLearner(course.duration || "Self-paced")}</span></div><div class="catalog-actions"><button class="learner-link-button" data-action="course-details" data-id="${escapeLearner(course.id)}">Course details</button>${courseAction}</div></div></article>`;
 }
 
 function renderCatalog() {
@@ -330,49 +425,352 @@ function renderCatalog() {
 
 function renderCatalogBilling(publishedCourses) {
   if (courseBundleAccess?.status === "active" || !publishedCourses.length) return "";
-  const payableCourses = publishedCourses.filter((course) => !ownsCourse(course.id)
-    && String(course.modules || "").split(/\r?\n/).map((module) => module.trim()).filter(Boolean).length > 1);
+  const payableCourses = publishedCourses.filter((course) => !ownsCourse(course.id) && (
+    isDropboxCourse(course.id) ||
+    String(course.modules || "").split(/\r?\n/).map((module) => module.trim()).filter(Boolean).length > 1
+  ));
   const selectedCourse = payableCourses.find((course) => course.id === billingCourseId) || payableCourses[0];
   billingCourseId = selectedCourse?.id || "";
   const courseOptions = payableCourses.map((course) =>
     `<option value="${escapeLearner(course.id)}"${course.id === billingCourseId ? " selected" : ""}>${escapeLearner(course.title)}</option>`
   ).join("");
   const singleCoursePlan = payableCourses.length
-    ? `<article class="course-plan-card"><span class="course-plan-tag">SINGLE COURSE</span><h3>Build skills in one subject</h3><p class="course-plan-summary">Get complete access to one course and all its learning materials.</p><div class="course-plan-price"><strong>${learnerMoney(COURSE_ACCESS_PRICE_NGN)}</strong><span>one-time</span></div><label class="course-plan-select-label" for="billing-course-select">Choose a course</label><select class="course-plan-select" id="billing-course-select" data-billing-course>${courseOptions}</select><ul class="course-plan-benefits"><li>Every module and lesson</li><li>Videos, PDFs and course resources</li><li>Assignments, quizzes and progress tracking</li></ul>${button("Continue with this course", "pay-selected-course", "", "primary")}</article>`
+    ? `<article class="course-plan-card"><span class="course-plan-tag">SINGLE COURSE</span><h3>Build skills in one subject</h3><p class="course-plan-summary">Get complete access to one course and all its learning materials.</p><div class="course-plan-price"><strong>${learnerMoneyInCurrency(COURSE_ACCESS_PRICE_USD, "USD")}</strong><span>one-time</span></div><label class="course-plan-select-label" for="billing-course-select">Choose a course</label><select class="course-plan-select" id="billing-course-select" data-billing-course>${courseOptions}</select><ul class="course-plan-benefits"><li>Every module and lesson</li><li>Videos, PDFs and course resources</li><li>Assignments, quizzes and progress tracking</li></ul>${button("Continue with this course", "pay-selected-course", "", "primary")}</article>`
     : "";
-  return `<section class="learner-panel course-purchase-panel catalog-billing"><header class="course-purchase-header"><div><span class="learner-kicker">COURSE ACCESS</span><h2>Choose how you want to learn</h2><p>Compare the plans and select the access that works for you. All payments are one-time.</p></div><span class="course-payment-secure">Secure checkout</span></header><div class="learner-panel-body"><div class="course-plan-grid${singleCoursePlan ? "" : " course-plan-grid-single"}">${singleCoursePlan}<article class="course-plan-card course-plan-featured"><span class="course-plan-recommendation">BEST VALUE</span><span class="course-plan-tag">ALL-COURSE ACCESS</span><h3>Learn across the catalog</h3><p class="course-plan-summary">A single plan for learners ready to explore more topics.</p><div class="course-plan-price"><strong>${learnerMoney(ALL_COURSES_PRICE_NGN)}</strong><span>one-time</span></div><ul class="course-plan-benefits"><li>Access to all published courses</li><li>Full course materials and activities</li><li>One payment, no recurring fees</li></ul>${button("Choose all-course access", "pay-all-courses", "", "primary")}</article></div></div></section>`;
+  return `<section class="learner-panel course-purchase-panel catalog-billing"><header class="course-purchase-header"><div><span class="learner-kicker">COURSE ACCESS</span><h2>Choose how you want to learn</h2><p>Compare the plans and select the access that works for you. All payments are one-time.</p></div><span class="course-payment-secure">Secure checkout · USD</span></header><div class="learner-panel-body"><div class="course-plan-grid${singleCoursePlan ? "" : " course-plan-grid-single"}">${singleCoursePlan}<article class="course-plan-card course-plan-featured"><span class="course-plan-recommendation">BEST VALUE</span><span class="course-plan-tag">ALL-COURSE ACCESS</span><h3>Learn across the catalog</h3><p class="course-plan-summary">A single plan for learners ready to explore more topics.</p><div class="course-plan-price"><strong>${learnerMoneyInCurrency(ALL_COURSES_PRICE_USD, "USD")}</strong><span>one-time</span></div><ul class="course-plan-benefits"><li>Access to all published courses</li><li>Full course materials and activities</li><li>One payment, no recurring fees</li></ul>${button("Choose all-course access", "pay-all-courses", "", "primary")}</article></div></div></section>`;
 }
 
 function courseDetails(course) {
   const objectives = (course.objectives || "").split(/\r?\n/).filter(Boolean);
-  const modules = (course.modules || "").split(/\r?\n/).filter(Boolean);
+  const modules = introductionFirst((course.modules || "").split(/\r?\n/).filter(Boolean), (module) => module);
   const materials = (course.materials || "").split("\n").filter(Boolean);
   const resources = ownsCourse(course.id)
     ? materials.map((item) => `<a href="${escapeLearner(item)}" target="_blank" rel="noopener noreferrer">Open learning material ↗</a>`).join("<br>") || "Materials are shared in the lessons."
     : "Additional course links unlock with full access.";
-  openLearnerModal(course.title, `<div class="course-detail-hero"><img src="${escapeLearner(course.thumbnail)}" alt=""><div class="course-detail-overlay"><h3>${escapeLearner(course.title)}</h3><p>${escapeLearner(course.category)} · ${escapeLearner(course.level || "All levels")} · ${escapeLearner(course.duration || "Self-paced")}</p></div></div><div class="learner-notice"><span>ⓘ</span><div>Module 1 is available to preview. Compare full-access plans in the course catalog.</div></div><div class="detail-sections"><div class="learner-detail-box"><h3>Introduction</h3><p>${escapeLearner(course.introduction || course.description || "Introduction coming soon.")}</p></div><div class="learner-detail-box"><h3>Learning objectives</h3><ul>${objectives.map((item) => `<li>${escapeLearner(item)}</li>`).join("") || "<li>Learning objectives coming soon.</li>"}</ul></div><div class="learner-detail-box"><h3>Course modules</h3><ul>${modules.map((item, index) => `<li>${escapeLearner(item)}${index === 0 ? " · Free preview" : " · Included with full access"}</li>`).join("") || "<li>Curriculum coming soon.</li>"}</ul></div><div class="learner-detail-box"><h3>About this course</h3><p>${escapeLearner(course.description || "Course description coming soon.")}</p></div><div class="learner-detail-box"><h3>Instructor</h3><p>${escapeLearner(course.instructor)}<br>Skill Up Hub course instructor</p></div><div class="learner-detail-box"><h3>Requirements & completion</h3><p>${escapeLearner(course.requirements || "No prerequisites listed.")}</p></div><div class="learner-detail-box"><h3>Assignments & quizzes</h3><p><strong>Assignment:</strong> ${escapeLearner(course.assignments || "To be announced.")}<br><strong>Quizzes:</strong> ${escapeLearner(course.quizzes || "To be announced.")}</p></div><div class="learner-detail-box"><h3>Learning resources</h3><p>${resources}</p></div></div><div class="modal-actions"><button class="learner-button learner-button-soft" data-close-learner-modal>Close</button><button class="learner-button learner-button-primary" data-action="open-learning-course" data-id="${escapeLearner(course.id)}">Start free module 1 →</button></div>`);
+  const courseNotice = ownsCourse(course.id)
+    ? "Your full course access is active."
+    : isDropboxCourse(course.id)
+      ? "Watch the first video for free. Purchase course access to continue with the rest of the videos and materials."
+      : "Module 1 is available to preview. Compare full-access plans in the course catalog.";
+  const courseAction = ownsCourse(course.id)
+    ? button("Continue learning →", "open-learning-course", course.id, "primary")
+    : isDropboxCourse(course.id)
+      ? button("Watch first video free →", "open-learning-course", course.id, "primary")
+      : button("Start free module 1 →", "open-learning-course", course.id, "primary");
+  openLearnerModal(course.title, `<div class="course-detail-hero"><img src="${escapeLearner(course.thumbnail)}" alt=""><div class="course-detail-overlay"><h3>${escapeLearner(course.title)}</h3><p>${escapeLearner(course.category)} · ${escapeLearner(course.level || "All levels")} · ${escapeLearner(course.duration || "Self-paced")}</p></div></div><div class="learner-notice"><span>ⓘ</span><div>${courseNotice}</div></div><div class="detail-sections"><div class="learner-detail-box"><h3>Introduction</h3><p>${escapeLearner(course.introduction || course.description || "Introduction coming soon.")}</p></div><div class="learner-detail-box"><h3>Learning objectives</h3><ul>${objectives.map((item) => `<li>${escapeLearner(item)}</li>`).join("") || "<li>Learning objectives coming soon.</li>"}</ul></div><div class="learner-detail-box"><h3>Course modules</h3><ul>${modules.map((item, index) => `<li>${escapeLearner(item)}${isDropboxCourse(course.id) ? " · First video free; payment required to continue" : index === 0 ? " · Free preview" : " · Included with full access"}</li>`).join("") || "<li>Curriculum coming soon.</li>"}</ul></div><div class="learner-detail-box"><h3>About this course</h3><p>${escapeLearner(course.description || "Course description coming soon.")}</p></div><div class="learner-detail-box"><h3>Instructor</h3><p>${escapeLearner(course.instructor)}<br>Skill Up Hub course instructor</p></div><div class="learner-detail-box"><h3>Requirements & completion</h3><p>${escapeLearner(course.requirements || "No prerequisites listed.")}</p></div><div class="learner-detail-box"><h3>Assignments & quizzes</h3><p><strong>Assignment:</strong> ${escapeLearner(course.assignments || "To be announced.")}<br><strong>Quizzes:</strong> ${escapeLearner(course.quizzes || "To be announced.")}</p></div><div class="learner-detail-box"><h3>Learning resources</h3><p>${resources}</p></div></div><div class="modal-actions"><button class="learner-button learner-button-soft" data-close-learner-modal>Close</button>${courseAction}</div>`);
 }
 
 function renderLearning() {
   const enrolled = enrolledCourses();
+  const pendingDropboxCourses = enrolled.filter((course) =>
+    isDropboxCourse(course.id) &&
+    !dropboxLessonsByCourse.has(course.id) &&
+    !dropboxLessonPromises.has(course.id) &&
+    !dropboxLessonErrors.has(course.id)
+  );
+  if (pendingDropboxCourses.length) {
+    window.setTimeout(() => {
+      if (activeLearnerView !== "learning") return;
+      pendingDropboxCourses.forEach((course) => void loadDropboxLessons(course.id, false, false));
+    }, 0);
+  }
   const rows = enrolled.map((course) => {
-    const complete = getProgress(course.id).completed;
+    const complete = isCourseComplete(course.id);
     const progress = progressPercent(course.id);
     const enrolledAt = learnerState.enrollments?.find((enrollment) => enrollment.courseId === course.id)?.enrolledAt
-      || learnerState.purchases.find((purchase) => purchase.courseId === course.id || purchase.plan === "bundle")?.purchasedAt;
-    return `<article class="learning-card"><div class="learning-card-image"><img src="${escapeLearner(course.thumbnail)}" alt="" loading="lazy"><span>${complete ? "COURSE COMPLETED" : "YOUR NEXT LESSON IS READY"}</span></div><div class="learning-card-body"><h3>${escapeLearner(course.title)}</h3><p>${escapeLearner(course.instructor)} · ${escapeLearner(course.duration || "Self-paced")} · Enrolled ${learnerDate(enrolledAt?.slice(0, 10))}</p><div class="learning-progress-header"><span>${complete ? "Completed" : "Course progress"}</span><strong>${progress}%</strong></div><div class="progress-track"><span style="width:${progress}%"></span></div><div class="learning-footer">${complete ? button("Course outline", "open-learning-course", course.id) : `<span class="muted">Last lesson: ${escapeLearner((course.modules || "").split("\n")[getProgress(course.id).lastLesson] || "Start learning")}</span>`}${button("Access course", "open-learning-course", course.id, "primary")}</div></div></article>`;
+      || learnerState.purchases.find((purchase) => purchase.courseId === course.id || purchase.plan === "bundle")?.purchasedAt
+      || courseAccess.find((access) => access.course_id === course.id && access.status === "active")?.granted_at
+      || (courseBundleAccess?.status === "active" ? courseBundleAccess.granted_at : "");
+    const savedDropboxProgress = (dropboxProgressByCourse.get(course.id) || [])
+      .filter((item) => item.last_watched_at)
+      .sort((left, right) => new Date(right.last_watched_at) - new Date(left.last_watched_at))[0];
+    const lastDropboxLesson = savedDropboxProgress
+      ? allDropboxLessons(course.id).find((lesson) => lesson.id === savedDropboxProgress.lesson_id)?.title
+      : "";
+    const lastLesson = isDropboxCourse(course.id)
+      ? lastDropboxLesson || "Start learning"
+      : (course.modules || "").split("\n")[getProgress(course.id).lastLesson] || "Start learning";
+    const previewOnly = isDropboxCourse(course.id) && !ownsCourse(course.id);
+    return `<article class="learning-card"><div class="learning-card-image"><img src="${escapeLearner(course.thumbnail)}" alt="" loading="lazy"><span>${complete ? "COURSE COMPLETED" : previewOnly ? "FREE VIDEO PREVIEW" : "YOUR NEXT LESSON IS READY"}</span></div><div class="learning-card-body"><h3>${escapeLearner(course.title)}</h3><p>${escapeLearner(course.instructor)} · ${escapeLearner(course.duration || "Self-paced")} · ${enrolledAt ? `Added ${learnerDate(enrolledAt.slice(0, 10))}` : previewOnly ? "First video free" : "Course access active"}</p><div class="learning-progress-header"><span>${complete ? "Completed" : "Course progress"}</span><strong>${progress}%</strong></div><div class="progress-track"><span style="width:${progress}%"></span></div><div class="learning-footer">${complete ? button("Course outline", "open-learning-course", course.id) : `<span class="muted">${previewOnly ? "First video free · payment unlocks the rest" : `Last lesson: ${escapeLearner(lastLesson)}`}</span>`}${button(previewOnly ? "Continue free preview" : "Access course", "open-learning-course", course.id, "primary")}</div></div></article>`;
   }).join("");
+  const dropboxCompletedLessons = enrolled
+    .filter((course) => isDropboxCourse(course.id))
+    .reduce((sum, course) => sum + (dropboxProgressByCourse.get(course.id) || [])
+      .filter((item) => item.is_completed).length, 0);
+  const lessonsCompleted = Object.values(learnerState.progress)
+    .reduce((sum, progress) => sum + (progress.completedLessons || []).length, 0)
+    + dropboxCompletedLessons;
   return `${pageHeading("My learning", "Your courses and saved learning progress.", button("Find another course", "navigate-catalog", "", "soft"))}
-    <div class="learner-stats"><article class="learner-stat"><div class="learner-stat-top"><span>Enrolled courses</span><span class="learner-stat-icon">▤</span></div><strong>${enrolled.length}</strong><small>Your personal learning library</small></article><article class="learner-stat"><div class="learner-stat-top"><span>In progress</span><span class="learner-stat-icon coral">▷</span></div><strong>${activeCourses().length}</strong><small>Pick up where you left off</small></article><article class="learner-stat"><div class="learner-stat-top"><span>Completed</span><span class="learner-stat-icon violet">✦</span></div><strong>${completedCourses().length}</strong><small>Celebrate your progress</small></article><article class="learner-stat"><div class="learner-stat-top"><span>Lessons completed</span><span class="learner-stat-icon amber">✓</span></div><strong>${Object.values(learnerState.progress).reduce((sum, progress) => sum + (progress.completedLessons || []).length, 0)}</strong><small>Keep up the great work</small></article></div>
-    <div class="learning-layout"><div class="lesson-list">${rows || `<section class="learner-panel">${empty("Your course library is empty.", "Explore courses and select Access course to add one to My learning.")}</section>`}</div><div>${panel("Course resources", "Helpful links for your studies", `<div class="resource-list">${learnerState.resources.slice(0, 3).map((resource) => `<div class="resource-row"><span class="activity-icon violet">▧</span><div class="activity-copy"><strong>${escapeLearner(resource.title)}</strong><small>${escapeLearner(resource.category)}</small></div><a class="learner-link-button" href="${escapeLearner(resource.link)}" target="_blank" rel="noopener noreferrer">Open ↗</a></div>`).join("") || empty("No resources added.")}</div>`)}</div></div>`;
+    <div class="learner-stats"><article class="learner-stat"><div class="learner-stat-top"><span>Enrolled courses</span><span class="learner-stat-icon">▤</span></div><strong>${enrolled.length}</strong><small>Your personal learning library</small></article><article class="learner-stat"><div class="learner-stat-top"><span>In progress</span><span class="learner-stat-icon coral">▷</span></div><strong>${activeCourses().length}</strong><small>Pick up where you left off</small></article><article class="learner-stat"><div class="learner-stat-top"><span>Completed</span><span class="learner-stat-icon violet">✦</span></div><strong>${completedCourses().length}</strong><small>Celebrate your progress</small></article><article class="learner-stat"><div class="learner-stat-top"><span>Lessons completed</span><span class="learner-stat-icon amber">✓</span></div><strong>${lessonsCompleted}</strong><small>Keep up the great work</small></article></div>
+    <div class="learning-layout"><div class="lesson-list">${rows || `<section class="learner-panel">${empty("No courses in your learning space yet.", "Browse Explore courses and start a free Dropbox video preview. It will be saved here automatically.")}</section>`}</div><div>${panel("Course resources", "Helpful links for your studies", `<div class="resource-list">${learnerState.resources.slice(0, 3).map((resource) => `<div class="resource-row"><span class="activity-icon violet">▧</span><div class="activity-copy"><strong>${escapeLearner(resource.title)}</strong><small>${escapeLearner(resource.category)}</small></div><a class="learner-link-button" href="${escapeLearner(resource.link)}" target="_blank" rel="noopener noreferrer">Open ↗</a></div>`).join("") || empty("No resources added.")}</div>`)}</div></div>`;
 }
 
-function openLearningCourse(id) {
+async function openLearningCourse(id) {
   const course = getCourse(id);
   if (!course) { notify("This course is not available.", "error"); return; }
+  if (isDropboxCourse(id) && !ownsCourse(id) && !hasDropboxPreviewEnrollment(id)) {
+    const saved = await saveLearnerState(() => {
+      learnerState.enrollments.push({
+        courseId: id,
+        enrolledAt: new Date().toISOString(),
+        accessType: "preview"
+      });
+      addActivity("▶", "coral", "Started free course preview", course.title);
+    }, "Free video preview added to My learning.");
+    if (!saved) return;
+  }
   certificateFocus = id;
   activeLearnerView = "course";
   renderLearnerView();
+  if (isDropboxCourse(id)) void loadDropboxLessons(id);
+}
+
+function isDropboxCourse(id) {
+  const course = getCourse(id);
+  return Boolean(course?.dropboxManaged || course?.dropboxFolderId);
+}
+
+async function loadDropboxLessons(courseId, force = false, renderWhileLoading = true) {
+  if (!isDropboxCourse(courseId) || dropboxLessonPromises.has(courseId)) return;
+  if (dropboxLessonsByCourse.has(courseId) && !force) return;
+  dropboxLessonErrors.delete(courseId);
+  const promise = (async () => {
+    try {
+      const [lessons, progress] = await Promise.all([
+        supabaseClient.listDropboxLessons(courseId),
+        supabaseClient.loadDropboxProgress(courseId)
+      ]);
+      if (!Array.isArray(lessons.modules) || !Array.isArray(progress)) {
+        throw new Error("Dropbox returned an invalid lesson response.");
+      }
+      lessons.modules = introductionFirst(lessons.modules, (module) => module.title)
+        .map((module) => ({
+          ...module,
+          lessons: introductionFirst(module.lessons, (lesson) => lesson.title)
+        }));
+      dropboxLessonsByCourse.set(courseId, lessons);
+      dropboxProgressByCourse.set(courseId, progress);
+      const allLessons = lessons.modules.flatMap((module) => module.lessons);
+      const selectedId = selectedDropboxLessonByCourse.get(courseId);
+      if (!allLessons.some((lesson) => lesson.id === selectedId) ||
+          (!ownsCourse(courseId) && !allLessons.some((lesson) =>
+            lesson.id === selectedId && lesson.isFreePreview
+          ))) {
+        const progressById = new Map(progress.map((item) => [item.lesson_id, item]));
+        const selected = allLessons.find((lesson) => {
+          const saved = progressById.get(lesson.id);
+          return lesson.isFreePreview && saved && !saved.is_completed &&
+            saved.last_position_seconds > 0;
+        }) || allLessons.find((lesson) => {
+          const saved = progressById.get(lesson.id);
+          return (!ownsCourse(courseId) ? lesson.isFreePreview : true) &&
+            saved && !saved.is_completed && saved.last_position_seconds > 0;
+        }) || allLessons.find((lesson) =>
+          !progressById.get(lesson.id)?.is_completed &&
+          (ownsCourse(courseId) || lesson.isFreePreview)
+        ) || allLessons.find((lesson) => lesson.isFreePreview) || allLessons[0];
+        if (selected) selectedDropboxLessonByCourse.set(courseId, selected.id);
+      }
+    } catch (error) {
+      dropboxLessonErrors.set(courseId, error.message || "Dropbox lessons could not be loaded.");
+      notify(`Could not load Dropbox course content: ${error.message}`, "error");
+    } finally {
+      dropboxLessonPromises.delete(courseId);
+      if (activeLearnerView === "course" && certificateFocus === courseId) {
+        renderLearnerView();
+        const selectedId = selectedDropboxLessonByCourse.get(courseId);
+        if (selectedId) void loadDropboxContentLink(courseId, selectedId);
+      } else if (activeLearnerView === "learning" || activeLearnerView === "dashboard") {
+        renderLearnerView();
+      }
+    }
+  })();
+  dropboxLessonPromises.set(courseId, promise);
+  if (renderWhileLoading) renderLearnerView();
+  return promise;
+}
+
+function allDropboxLessons(courseId) {
+  return dropboxLessonsByCourse.get(courseId)?.modules.flatMap((module) => module.lessons) || [];
+}
+
+function isFreeDropboxPreview(courseId, lessonId) {
+  return allDropboxLessons(courseId).some((lesson) =>
+    lesson.id === lessonId && lesson.isFreePreview && lesson.contentType === "video"
+  );
+}
+
+function dropboxContentKey(courseId, lessonId) {
+  return `${courseId}:${lessonId}`;
+}
+
+async function loadDropboxContentLink(courseId, lessonId, force = false) {
+  const key = dropboxContentKey(courseId, lessonId);
+  if (dropboxContentPromises.has(key)) return dropboxContentPromises.get(key);
+  if (dropboxContentByLesson.has(key) && !force) return dropboxContentByLesson.get(key);
+  dropboxContentErrors.delete(key);
+  const promise = (async () => {
+    try {
+      const content = await supabaseClient.getDropboxContentLink(courseId, lessonId);
+      if (!content?.url || !/^https:\/\//i.test(content.url)) {
+        throw new Error("Dropbox did not return a secure lesson link.");
+      }
+      dropboxContentByLesson.set(key, content);
+      return content;
+    } catch (error) {
+      dropboxContentErrors.set(key, error.message || "This learning material could not be loaded.");
+      return null;
+    } finally {
+      dropboxContentPromises.delete(key);
+      if (activeLearnerView === "course" && certificateFocus === courseId) renderLearnerView();
+    }
+  })();
+  dropboxContentPromises.set(key, promise);
+  if (activeLearnerView === "course" && certificateFocus === courseId) renderLearnerView();
+  return promise;
+}
+
+function isDropboxBookmarked(courseId, lessonId) {
+  return (learnerState.dropboxBookmarks || []).some((bookmark) =>
+    bookmark.courseId === courseId && bookmark.lessonId === lessonId
+  );
+}
+
+function renderDropboxCourseRoom(course) {
+  const result = dropboxLessonsByCourse.get(course.id);
+  const loading = dropboxLessonPromises.has(course.id);
+  const error = dropboxLessonErrors.get(course.id);
+  const modules = result?.modules || [];
+  const lessons = allDropboxLessons(course.id);
+  const progressById = new Map((dropboxProgressByCourse.get(course.id) || []).map((item) => [item.lesson_id, item]));
+  const selectedId = selectedDropboxLessonByCourse.get(course.id);
+  const selected = lessons.find((lesson) => lesson.id === selectedId);
+  const hasFullAccess = ownsCourse(course.id);
+  const selectedLocked = Boolean(selected && !hasFullAccess && !selected.isFreePreview);
+  const selectedModule = modules.find((module) => module.lessons.some((lesson) => lesson.id === selectedId));
+  const selectedModuleIndex = selectedModule ? modules.indexOf(selectedModule) : -1;
+  const selectedKey = selected ? dropboxContentKey(course.id, selected.id) : "";
+  const selectedContent = selectedKey ? dropboxContentByLesson.get(selectedKey) : null;
+  const selectedError = selectedKey ? dropboxContentErrors.get(selectedKey) : "";
+  const selectedLoading = selectedKey && dropboxContentPromises.has(selectedKey);
+  const completed = lessons.filter((lesson) => progressById.get(lesson.id)?.is_completed).length;
+  const percentage = lessons.length ? Math.round(completed / lessons.length * 100) : 0;
+  const playerContent = !selected
+    ? loading ? `<div class="classroom-player-placeholder" role="status">Loading your course lessons…</div>`
+      : error ? `<div class="classroom-player-placeholder"><strong>Lessons could not be loaded.</strong><p>${escapeLearner(error)}</p>${button("Try again", "retry-dropbox-lessons", course.id)}</div>`
+        : `<div class="classroom-player-placeholder"><strong>No Dropbox lessons are available yet.</strong><p>Supported video and learning files appear here after an administrator syncs the course folder.</p></div>`
+    : selectedLocked ? `<div class="classroom-player-placeholder"><strong>This lesson is part of the full course.</strong><p>The first video is free. Purchase access to continue learning.</p>${button("Purchase course", "pay-course", course.id, "primary")}</div>`
+      : selectedLoading ? `<div class="classroom-player-placeholder" role="status">Securely loading ${escapeLearner(selected.title)}…</div>`
+      : selectedError ? `<div class="classroom-player-placeholder"><strong>This lesson could not be loaded.</strong><p>${escapeLearner(selectedError)}</p><button class="learner-button learner-button-primary" data-action="retry-dropbox-content" data-id="${escapeLearner(selected.id)}" data-course-id="${escapeLearner(course.id)}">Try again</button></div>`
+        : !selectedContent ? `<div class="classroom-player-placeholder" role="status">Preparing lesson…</div>`
+          : selectedContent.contentType === "video" && selectedContent.mimeType?.startsWith("video/")
+            ? `<div class="classroom-video-stage"><video controls playsinline preload="metadata" src="${escapeLearner(selectedContent.url)}" data-dropbox-player data-dropbox-course-id="${escapeLearner(course.id)}" data-dropbox-lesson-id="${escapeLearner(selected.id)}"><a href="${escapeLearner(selectedContent.url)}">Open video</a></video><div class="classroom-video-footer"><p class="classroom-player-status" data-dropbox-video-status role="status"></p><button class="learner-link-button" data-action="retry-dropbox-content" data-id="${escapeLearner(selected.id)}" data-course-id="${escapeLearner(course.id)}">Refresh video link</button></div></div>`
+            : selectedContent.mimeType === "application/pdf"
+              ? `<iframe class="classroom-document-frame" src="${escapeLearner(selectedContent.url)}" title="${escapeLearner(selected.title)}" loading="lazy"></iframe>`
+              : `<div class="classroom-player-placeholder"><span class="classroom-material-icon" aria-hidden="true">▧</span><strong>${escapeLearner(selected.fileName)}</strong><p>This material opens in a new tab.</p><a class="learner-button learner-button-primary" href="${escapeLearner(selectedContent.url)}" target="_blank" rel="noopener noreferrer">Open learning material ↗</a></div>`;
+  const bookmarkLessons = (learnerState.dropboxBookmarks || [])
+    .filter((bookmark) => bookmark.courseId === course.id)
+    .map((bookmark) => lessons.find((lesson) => lesson.id === bookmark.lessonId))
+    .filter(Boolean);
+  const bookmarkRows = bookmarkLessons.map((lesson) => `<button class="classroom-bookmark-row${lesson.id === selected?.id ? " active" : ""}" data-action="open-dropbox-lesson" data-id="${escapeLearner(lesson.id)}" data-course-id="${escapeLearner(course.id)}"><span class="classroom-bookmark-play" aria-hidden="true">▶</span><span><strong>${escapeLearner(lesson.title)}</strong><small>${escapeLearner(lesson.fileName)}</small></span><span class="classroom-bookmark-tag">${lesson.contentType === "video" ? "Video" : "Material"}</span></button>`).join("");
+  const moduleLessonRows = (selectedModule?.lessons || []).map((lesson, index) => {
+    const saved = progressById.get(lesson.id);
+    const accessible = hasFullAccess || lesson.isFreePreview;
+    const status = saved?.is_completed ? "Completed" : saved?.last_position_seconds ? "In progress" : lesson.isFreePreview ? "Free first video" : !accessible ? "Payment required" : lesson.contentType === "video" ? "Video lesson" : "Learning material";
+    return `<button class="classroom-module-lesson${lesson.id === selected?.id ? " active" : ""}${accessible ? "" : " locked"}" data-action="open-dropbox-lesson" data-id="${escapeLearner(lesson.id)}" data-course-id="${escapeLearner(course.id)}"><span class="classroom-module-lesson-number">${saved?.is_completed ? "✓" : index + 1}</span><span class="classroom-module-lesson-copy"><strong>${escapeLearner(lesson.title)}</strong><small>${escapeLearner(lesson.fileName)} · ${status}</small></span><span class="classroom-module-lesson-arrow">${accessible ? "›" : "🔒"}</span></button>`;
+  }).join("");
+  const watchedVideos = lessons
+    .filter((lesson) => lesson.contentType === "video")
+    .filter((lesson) => {
+      const saved = progressById.get(lesson.id);
+      return saved && (saved.last_position_seconds > 0 || saved.is_completed);
+    })
+    .sort((left, right) => new Date(progressById.get(right.id).last_watched_at || 0) - new Date(progressById.get(left.id).last_watched_at || 0));
+  const recentLessons = (watchedVideos.length ? watchedVideos : lessons.filter((lesson) => lesson.contentType === "video")).slice(0, 3);
+  const recentRows = recentLessons.map((lesson) => {
+    const saved = progressById.get(lesson.id);
+    const lessonProgress = saved?.completion_percentage || 0;
+    const accessible = hasFullAccess || lesson.isFreePreview;
+    return `<div class="classroom-recent-row"><span class="classroom-recent-icon" aria-hidden="true">${lesson.contentType === "video" ? "▶" : "▧"}</span><div class="classroom-recent-copy"><strong>${escapeLearner(lesson.title)}</strong><small>${escapeLearner(lesson.fileName)}${saved?.last_watched_at ? ` · ${learnerRelativeDate(saved.last_watched_at.slice(0, 10))}` : lesson.isFreePreview ? " · Free preview" : " · Payment required"}</small><span class="classroom-mini-progress"><i style="width:${lessonProgress}%"></i></span></div><button class="learner-link-button" data-action="open-dropbox-lesson" data-id="${escapeLearner(lesson.id)}" data-course-id="${escapeLearner(course.id)}">${accessible ? saved?.last_position_seconds ? "Continue" : "Start" : "Unlock"}</button></div>`;
+  }).join("");
+  const videoCount = lessons.filter((lesson) => lesson.contentType === "video").length;
+  const documentCount = lessons.length - videoCount;
+  const categories = [
+    { title: "Video lessons", count: videoCount, icon: "▶", tone: "coral" },
+    { title: "Learning materials", count: documentCount, icon: "▧", tone: "violet" },
+    { title: "Course modules", count: modules.length, icon: "▤", tone: "amber" }
+  ];
+  const pathModules = modules.map((module, index) => {
+    const moduleCompleted = module.lessons.every((lesson) => progressById.get(lesson.id)?.is_completed);
+    const firstIncomplete = module.lessons.find((lesson) =>
+      !progressById.get(lesson.id)?.is_completed &&
+      (hasFullAccess || lesson.isFreePreview)
+    ) || module.lessons.find((lesson) =>
+      hasFullAccess || lesson.isFreePreview
+    ) || module.lessons[0];
+    const moduleAccessible = hasFullAccess || module.lessons.some((lesson) => lesson.isFreePreview);
+    return `<button class="classroom-path-module${index === selectedModuleIndex ? " active" : ""}${moduleAccessible ? "" : " locked"}" data-action="open-dropbox-lesson" data-id="${escapeLearner(firstIncomplete.id)}" data-course-id="${escapeLearner(course.id)}"><span class="classroom-path-icon${moduleCompleted ? " complete" : ""}">${moduleCompleted ? "✓" : index + 1}</span><span class="classroom-path-copy"><strong>${escapeLearner(module.title)}</strong><small>${module.lessons.filter((lesson) => progressById.get(lesson.id)?.is_completed).length}/${module.lessons.length} lessons${moduleAccessible ? "" : " · Payment required"}</small></span><span class="classroom-path-state" aria-label="${moduleCompleted ? "Completed" : moduleAccessible ? "Open module" : "Payment required"}">${moduleCompleted ? "✓" : moduleAccessible ? "›" : "🔒"}</span></button>`;
+  }).join("");
+  const startedCount = lessons.filter((lesson) => {
+    const saved = progressById.get(lesson.id);
+    return saved && (saved.last_position_seconds > 0 || saved.is_completed);
+  }).length;
+  const materialKind = selected?.contentType === "video" ? "VIDEO LESSON" : "COURSE MATERIAL";
+  const bookmarkButton = selected
+    ? `<button class="learner-button learner-button-soft classroom-bookmark-toggle" data-action="toggle-dropbox-bookmark" data-id="${escapeLearner(selected.id)}" data-course-id="${escapeLearner(course.id)}" aria-pressed="${isDropboxBookmarked(course.id, selected.id)}">${isDropboxBookmarked(course.id, selected.id) ? "★ Saved bookmark" : "☆ Bookmark lesson"}</button>`
+    : "";
+  const courseActions = `${button("← My learning", "navigate-learning")}${hasFullAccess ? "" : button("Purchase course", "pay-course", course.id, "primary")}`;
+  const continueLesson = lessons.find((lesson) =>
+    !progressById.get(lesson.id)?.is_completed &&
+    (hasFullAccess || lesson.isFreePreview)
+  ) || selected;
+  return `${pageHeading(course.title, `${escapeLearner(course.instructor)} · Your classroom`, courseActions)}
+    <div class="dropbox-classroom">
+      <main class="dropbox-classroom-main">
+        <section class="classroom-player-card" aria-label="Lesson player">
+          <div class="classroom-player-frame">${playerContent}</div>
+          <div class="classroom-player-details"><div><p class="classroom-eyebrow">${selectedModule ? `MODULE ${selectedModuleIndex + 1} · ` : ""}${materialKind}</p><h2>${escapeLearner(selected?.title || course.title)}</h2><p>${escapeLearner(selected?.fileName || "Select a lesson from your learning path to begin.")}</p></div>${bookmarkButton}</div>
+        </section>
+        <section class="classroom-section"><header class="classroom-section-header"><div><h2>Bookmarks</h2><p>Keep your important lessons close</p></div><span>${bookmarkLessons.length} saved</span></header><div class="classroom-bookmark-list">${bookmarkRows || `<div class="classroom-inline-empty">No bookmarks yet. Save the current lesson to find it here later.</div>`}</div></section>
+        <section class="classroom-section"><header class="classroom-section-header"><div><h2>Categories</h2><p>Explore the materials in this course</p></div></header><div class="classroom-category-grid">${categories.map((category) => `<article class="classroom-category-card"><span class="classroom-category-icon ${category.tone}">${category.icon}</span><div><strong>${escapeLearner(category.title)}</strong><small>${category.count} ${category.count === 1 ? "item" : "items"}</small></div></article>`).join("")}</div></section>
+        <section class="classroom-section"><header class="classroom-section-header"><div><h2>${escapeLearner(selectedModule?.title || "Module lessons")}</h2><p>Lessons and materials in this module</p></div><span>${selectedModule?.lessons.length || 0} items</span></header><div class="classroom-module-lesson-list">${moduleLessonRows || `<div class="classroom-inline-empty">Choose a module from your learning path to view its lessons.</div>`}</div></section>
+        <section class="classroom-section"><header class="classroom-section-header"><div><h2>Recent videos</h2><p>${watchedVideos.length ? "Pick up where you left off" : "Start with a lesson from your course"}</p></div><span>${recentLessons.length} lesson${recentLessons.length === 1 ? "" : "s"}</span></header><div class="classroom-recent-list">${recentRows || `<div class="classroom-inline-empty">Lessons will appear here after they are synced by an administrator.</div>`}</div></section>
+      </main>
+      <aside class="dropbox-classroom-sidebar">
+        <section class="classroom-side-card classroom-progress-card"><div class="classroom-side-heading"><div><h2>Learning path progress</h2><p>${escapeLearner(course.title)}</p></div></div><div class="classroom-progress-ring" style="--classroom-progress:${percentage}%"><span><strong>${percentage}%</strong><small>Complete</small></span></div><p class="classroom-progress-caption">${completed} of ${lessons.length} lessons completed</p>${continueLesson && (hasFullAccess || continueLesson.isFreePreview) ? `<button class="learner-button learner-button-primary classroom-continue" data-action="open-dropbox-lesson" data-id="${escapeLearner(continueLesson.id)}" data-course-id="${escapeLearner(course.id)}">${hasFullAccess ? "Continue learning" : "Watch free video"}</button>` : ""}</section>
+        <section class="classroom-side-card"><header class="classroom-side-heading"><div><h2>Path modules</h2><p>Your course learning path</p></div></header><div class="classroom-path-list">${pathModules || (loading ? `<div class="classroom-inline-empty">Loading modules…</div>` : `<div class="classroom-inline-empty">No modules are available yet.</div>`)}</div></section>
+        <section class="classroom-side-card"><header class="classroom-side-heading"><div><h2>Your stats</h2><p>Progress in this course</p></div></header><div class="classroom-stat-list"><div><span class="classroom-stat-icon coral">▶</span><span><strong>${startedCount}</strong><small>Lessons started</small></span></div><div><span class="classroom-stat-icon teal">✓</span><span><strong>${completed}</strong><small>Lessons completed</small></span></div><div><span class="classroom-stat-icon violet">▧</span><span><strong>${documentCount}</strong><small>Other materials</small></span></div></div></section>
+      </aside>
+    </div>`;
+}
+
+async function saveDropboxPlaybackProgress(courseId, lessonId, video) {
+  if ((!ownsCourse(courseId) && !isFreeDropboxPreview(courseId, lessonId)) ||
+      !Number.isFinite(video.duration) || video.duration <= 0) return;
+  try {
+    const saved = await supabaseClient.saveDropboxProgress(lessonId, video.currentTime, video.duration);
+    const progress = dropboxProgressByCourse.get(courseId) || [];
+    dropboxProgressByCourse.set(courseId, [...progress.filter((item) => item.lesson_id !== lessonId), saved]);
+  } catch (error) {
+    notify(`Could not save video progress: ${error.message}`, "error");
+  }
+}
+
+async function openDropboxLesson(courseId, lessonId) {
+  const lessons = allDropboxLessons(courseId);
+  const lessonIndex = lessons.findIndex((lesson) => lesson.id === lessonId);
+  const lesson = lessons[lessonIndex];
+  if (!lesson) {
+    notify("This Dropbox lesson is unavailable.", "error");
+    return;
+  }
+  if (!ownsCourse(courseId) && !lesson.isFreePreview) {
+    await startCoursePayment("course", courseId);
+    return;
+  }
+  selectedDropboxLessonByCourse.set(courseId, lessonId);
+  renderLearnerView();
+  await loadDropboxContentLink(courseId, lessonId);
 }
 
 async function accessCourse(id) {
@@ -381,57 +779,35 @@ async function accessCourse(id) {
     notify("This course is not currently available.", "error");
     return;
   }
-  openLearningCourse(id);
+  await openLearningCourse(id);
 }
 
-async function startCoursePayment(courseId, buttonElement) {
-  if (ownsCourse(courseId)) {
-    notify("You already have full access to this course.");
+async function startCoursePayment(plan, courseId, element) {
+  if (plan === "course" && (!courseId || !getCourse(courseId))) {
+    notify("Select an available course before continuing.", "error");
     return;
   }
-  const course = getCourse(courseId);
-  if (!course || course.status !== "Published") {
-    notify("This course is not currently available.", "error");
+  if (plan === "bundle" && courseBundleAccess?.status === "active") {
+    notify("Your all-course access is already active.");
     return;
   }
-  return startPaymentCheckout("course", courseId, buttonElement);
-}
-
-async function startBundlePayment(buttonElement) {
-  if (courseBundleAccess?.status === "active") {
-    notify("You already have all-course access.");
-    return;
-  }
-  if (!learnerState.courses.some((course) => course.status === "Published")) {
-    notify("There are no published courses available for the bundle yet.", "error");
-    return;
-  }
-  return startPaymentCheckout("bundle", null, buttonElement);
-}
-
-async function startPaymentCheckout(plan, courseId, buttonElement) {
-  const originalLabel = buttonElement?.textContent;
-  if (buttonElement) {
-    buttonElement.disabled = true;
-    buttonElement.textContent = "Connecting to Paystack…";
+  const callback = new URL(window.location.href);
+  ["payment", "action", "reference", "trxref"].forEach((key) => callback.searchParams.delete(key));
+  const previousLabel = element?.textContent;
+  if (element) {
+    element.disabled = true;
+    element.textContent = "Connecting to Paystack…";
   }
   try {
-    const callbackUrl = new URL("student.html", window.location.href);
-    callbackUrl.searchParams.set("payment", plan);
-    callbackUrl.searchParams.set("action", "verify");
     const checkout = plan === "bundle"
-      ? await supabaseClient.initializeBundlePayment(callbackUrl.href)
-      : await supabaseClient.initializeCoursePayment(courseId, callbackUrl.href);
-    const checkoutUrl = new URL(checkout.authorizationUrl);
-    if (checkoutUrl.origin !== "https://checkout.paystack.com") {
-      throw new Error("Paystack returned an unexpected checkout address.");
-    }
-    window.location.assign(checkoutUrl.href);
+      ? await supabaseClient.initializeBundlePayment(callback.href)
+      : await supabaseClient.initializeCoursePayment(courseId, callback.href);
+    window.location.assign(checkout.authorizationUrl);
   } catch (error) {
-    notify(`Could not start ${plan === "bundle" ? "all-course" : "course"} payment: ${error.message}`, "error");
-    if (buttonElement?.isConnected) {
-      buttonElement.disabled = false;
-      buttonElement.textContent = originalLabel || `Pay ${learnerMoney(plan === "bundle" ? ALL_COURSES_PRICE_NGN : COURSE_ACCESS_PRICE_NGN)}`;
+    notify(`Could not start checkout: ${error.message}`, "error");
+    if (element) {
+      element.disabled = false;
+      element.textContent = previousLabel;
     }
   }
 }
@@ -439,7 +815,7 @@ async function startPaymentCheckout(plan, courseId, buttonElement) {
 function getCourseMaterials(course) {
   return [...new Set(String(course.materials || "").split(/\r?\n/)
     .map((material) => material.trim())
-    .filter((material) => material && !/^bunny-stream:|^course-videos\//i.test(material)))];
+    .filter((material) => material && !/^course-videos\//i.test(material)))];
 }
 
 function normalizeCourseMaterial(material) {
@@ -463,11 +839,13 @@ function renderCourseRoom() {
     activeLearnerView = "learning";
     return renderLearning();
   }
+  if (isDropboxCourse(course.id)) return renderDropboxCourseRoom(course);
   const progress = getProgress(course.id);
   const owned = ownsCourse(course.id);
-  const lessons = (course.modules || "").split(/\r?\n/).filter(Boolean);
+  const lessons = introductionFirst((course.modules || "").split(/\r?\n/).filter(Boolean)
+    .map((title, index) => ({ title, index })), (lesson) => lesson.title);
   const objectives = (course.objectives || "").split(/\r?\n/).filter(Boolean);
-  const rows = lessons.map((lesson, index) => {
+  const rows = lessons.map(({ title: lesson, index }, displayIndex) => {
     const completed = owned && progress.completedLessons.includes(index);
     const current = progress.lastLesson === index && !completed;
     const lessonStatus = owned
@@ -475,8 +853,8 @@ function renderCourseRoom() {
       : index === 0 ? "Free preview" : "Locked · full access required";
     const material = course.moduleMaterials?.[index];
     const canOpenModule = owned || index === 0;
-    const materialPreview = canOpenModule && material ? `<details class="lesson-material-preview" data-course-material-preview data-course-id="${escapeLearner(course.id)}" data-material-module-index="${index}" data-material-provider="${escapeLearner(material.provider || "supabase")}" data-material-path="${escapeLearner(material.path || "")}" data-material-video-id="${escapeLearner(material.videoId || "")}" data-material-type="${escapeLearner(material.mimeType)}"><summary>Preview ${material.mimeType === "application/pdf" ? "PDF" : "video"} · ${escapeLearner(material.fileName)}</summary><div class="lesson-material-player" data-material-preview>Open to load this lesson material.</div></details>` : "";
-    const lessonContent = `<span class="lesson-number">${completed ? "✓" : index + 1}</span><span class="lesson-details"><strong>${escapeLearner(lesson)}</strong><small>Module ${index + 1} · ${lessonStatus}</small></span>${owned ? `<button class="lesson-complete" type="button" aria-pressed="${completed}" aria-label="${completed ? "Mark lesson incomplete" : "Mark lesson complete"}" data-action="toggle-lesson" data-id="${escapeLearner(course.id)}" data-lesson="${index}">${completed ? "✓" : ""}</button>` : index > 0 ? `<span class="learner-badge pending">Locked</span>` : ""}`;
+    const materialPreview = canOpenModule && material ? `<details class="lesson-material-preview" data-course-material-preview data-course-id="${escapeLearner(course.id)}" data-material-module-index="${index}" data-material-path="${escapeLearner(material.path || "")}" data-material-type="${escapeLearner(material.mimeType)}"><summary>Preview ${material.mimeType === "application/pdf" ? "PDF" : "video"} · ${escapeLearner(material.fileName)}</summary><div class="lesson-material-player" data-material-preview>Open to load this lesson material.</div></details>` : "";
+    const lessonContent = `<span class="lesson-number">${completed ? "✓" : displayIndex + 1}</span><span class="lesson-details"><strong>${escapeLearner(lesson)}</strong><small>Module ${displayIndex + 1} · ${lessonStatus}</small></span>${owned ? `<button class="lesson-complete${completed ? " is-complete" : ""}" type="button" aria-pressed="${completed}" aria-label="${completed ? "Mark lesson incomplete" : "Mark lesson complete"}" data-action="toggle-lesson" data-id="${escapeLearner(course.id)}" data-lesson="${index}"><span aria-hidden="true">${completed ? "✓" : "+"}</span>${completed ? "Completed" : "Mark complete"}</button>` : index > 0 ? `<span class="learner-badge pending">Locked</span>` : ""}`;
     return `<article class="lesson-row"><div class="lesson-row-main">${lessonContent}</div>${materialPreview}</article>`;
   }).join("");
   const materialLinks = getCourseMaterials(course).map((link) => {
@@ -498,33 +876,25 @@ function renderCourseRoom() {
 async function loadLessonMaterialPreview(details) {
   if (details.dataset.loaded || details.dataset.loading) return;
   const courseId = details.dataset.courseId;
-  const provider = details.dataset.materialProvider;
   const path = details.dataset.materialPath;
-  const videoId = details.dataset.materialVideoId;
   const moduleIndex = Number(details.dataset.materialModuleIndex);
   const course = getCourse(courseId);
   const material = course?.moduleMaterials?.[moduleIndex];
   const validModuleIndex = Number.isInteger(moduleIndex) && moduleIndex >= 0;
-  const materialMatches = Boolean(material && (provider === "bunny"
-    ? material.provider === "bunny" && material.videoId === videoId
-    : material.provider === "supabase" && material.path === path));
+  const materialMatches = Boolean(material && material.provider === "supabase" && material.path === path);
   const preview = details.querySelector("[data-material-preview]");
   if (!preview) return;
   if (!course || !validModuleIndex || (!ownsCourse(courseId) && moduleIndex !== 0) || !materialMatches ||
-      (provider === "bunny" ? !videoId : !path.startsWith(`${courseId}/`))) {
+      !path.startsWith(`${courseId}/`)) {
     preview.textContent = "This lesson material is unavailable.";
     return;
   }
   details.dataset.loading = "true";
   preview.textContent = "Loading preview…";
   try {
-    const url = provider === "bunny"
-      ? await supabaseClient.createBunnyPlaybackUrl(courseId, videoId)
-      : await supabaseClient.createCourseMaterialSignedUrl(path);
+    const url = await supabaseClient.createCourseMaterialSignedUrl(path);
     if (!details.isConnected || !details.open) return;
-    if (provider === "bunny") {
-      preview.innerHTML = `<iframe src="${escapeLearner(url)}" title="${escapeLearner(material.fileName)}" loading="lazy" allow="autoplay; encrypted-media; picture-in-picture; fullscreen" allowfullscreen></iframe>`;
-    } else if (material.mimeType === "application/pdf") {
+    if (material.mimeType === "application/pdf") {
       preview.innerHTML = `<iframe src="${escapeLearner(url)}" title="${escapeLearner(material.fileName)}" loading="lazy"></iframe><a href="${escapeLearner(url)}" target="_blank" rel="noopener noreferrer">Open PDF in a new tab ↗</a>`;
     } else if (["video/mp4", "video/quicktime", "video/webm"].includes(material.mimeType)) {
       preview.innerHTML = `<video controls playsinline preload="metadata" src="${escapeLearner(url)}"><a href="${escapeLearner(url)}">Open video</a></video>`;
@@ -545,7 +915,7 @@ function updateCourseProgress(id, lessonIndex, markCompleted) {
   if (!ownsCourse(id)) { notify("Enroll in this course to update lesson progress.", "error"); return; }
   const course = getCourse(id);
   const lessonCount = (course?.modules || "").split("\n").filter(Boolean).length;
-  if (lessonIndex < 0 || lessonIndex >= lessonCount) return;
+  if (!Number.isInteger(lessonIndex) || lessonIndex < 0 || lessonIndex >= lessonCount) return;
   saveLearnerState(() => {
     if (!learnerState.progress[id]) learnerState.progress[id] = getProgress(id);
     const progress = learnerState.progress[id];
@@ -553,15 +923,18 @@ function updateCourseProgress(id, lessonIndex, markCompleted) {
     if (markCompleted) completed.add(lessonIndex);
     else completed.delete(lessonIndex);
     progress.completedLessons = [...completed].sort((a, b) => a - b);
-    progress.lastLesson = Math.min(lessonCount - 1, lessonIndex + (markCompleted ? 1 : 0));
+    progress.lastLesson = Array.from({ length: lessonCount }, (_, index) => index)
+      .find((index) => !completed.has(index)) ?? lessonCount - 1;
     progress.updatedAt = new Date().toISOString();
     if (progress.completedLessons.length === lessonCount && lessonCount > 0) {
       progress.completed = true;
       progress.certificateId ||= `SKILLUP-${learnerToday.getFullYear()}-${id.replace("c-", "").toUpperCase()}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
+      progress.completedAt ||= progress.updatedAt;
       progress.feedback ||= "Congratulations on completing your course.";
       learnerState.activities.unshift({ icon: "✦", tone: "amber", title: "Course completed", detail: course.title, date: learnerDay() });
     } else {
       progress.completed = false;
+      delete progress.completedAt;
     }
   }, markCompleted ? "Lesson progress saved." : "Lesson marked incomplete.");
 }
@@ -680,7 +1053,7 @@ function renderReferrals() {
   if (referralCenter.error) return `${pageHeading("Referral programme", "Share your link and track eligible referrals.")}<section class="learner-panel"><div class="learner-panel-body"><p class="security-description">Referral information could not be loaded: ${escapeLearner(referralCenter.error)}</p>${button("Try again", "refresh-referrals", "", "soft")}</div></section>`;
   if (!referralCenter.summary) return "";
   const referral = referralCenter.summary;
-  const history = referral.history.map((item) => `<div class="activity-row"><span class="activity-icon violet">${item.conversion ? "✓" : "↗"}</span><div class="activity-copy"><strong>${escapeLearner(item.name || "Referred learner")}</strong><small>${escapeLearner(item.description || "Registered using your referral link")} · ${learnerDate(item.date)}</small></div><span class="activity-time">${item.conversion ? "Verified purchase" : "Registration"}</span></div>`).join("");
+  const history = referral.history.map((item) => `<div class="activity-row"><span class="activity-icon violet">${item.conversion ? "✓" : "↗"}</span><div class="activity-copy"><strong>${escapeLearner(item.name || "Referred learner")}</strong><small>${escapeLearner(item.description || "Registered using your referral link")} · ${learnerDate(item.date)}</small></div><span class="activity-time">${item.conversion ? "Historical purchase" : "Registration"}</span></div>`).join("");
   const referralUrl = new URL("auth.html", window.location.href);
   referralUrl.searchParams.set("mode", "register");
   referralUrl.searchParams.set("ref", referral.code);
@@ -691,17 +1064,17 @@ function renderReferrals() {
   const withdrawalDescription = referral.payoutAccount
     ? `Request any amount up to your available balance of ${learnerMoney(referral.commission)}. Skill Up Hub will review and pay by bank transfer.`
     : "Save your bank details before requesting a withdrawal.";
-  return `${pageHeading("Referral programme", "Share your personal link and track registered learners and verified course purchases.")}
-    <section class="referral-hero"><div class="referral-hero-copy"><p class="learner-kicker">YOUR REFERRAL SPACE</p><h2>Good skills are worth <span>sharing.</span></h2><p>Earn ${referral.rate}% of each referred learner's verified course or all-course payment. You can request manual bank-transfer withdrawals from your available balance.</p></div><div class="referral-link-card"><div class="referral-link-label">YOUR PERSONAL LINK</div><div class="referral-link-code">${escapeLearner(referralUrl.href)}</div><button class="learner-button learner-button-lime" data-action="copy-referral">Copy referral link</button><div class="referral-link-foot"><span class="referral-link-status"></span>Your referral code: ${escapeLearner(referral.code)}</div></div><span class="referral-hero-mark" aria-hidden="true">↗</span></section>
+  return `${pageHeading("Referral programme", "Share your link and earn commissions on verified course purchases.")}
+    <section class="referral-hero"><div class="referral-hero-copy"><p class="learner-kicker">YOUR REFERRAL SPACE</p><h2>Good skills are worth <span>sharing.</span></h2><p>Invite learners with your personal link. Eligible commissions are recorded after a referred learner's course payment is verified. You can request manual bank-transfer withdrawals from your available balance.</p></div><div class="referral-link-card"><div class="referral-link-label">YOUR PERSONAL LINK</div><div class="referral-link-code">${escapeLearner(referralUrl.href)}</div><button class="learner-button learner-button-lime" data-action="copy-referral">Copy referral link</button><div class="referral-link-foot"><span class="referral-link-status"></span>Your referral code: ${escapeLearner(referral.code)}</div></div><span class="referral-hero-mark" aria-hidden="true">↗</span></section>
     ${realtimeMessage}
-    <div class="referral-metrics"><div class="referral-metric"><span>Registrations</span><strong>${referral.registrations}</strong><small>Accounts attributed to your link</small></div><div class="referral-metric violet"><span>Verified purchases</span><strong>${referral.conversions}</strong><small>Referred learners with a verified payment</small></div><div class="referral-metric lime"><span>Commission balance</span><strong>${learnerMoney(referral.commission)}</strong><small>${referral.rate}% of verified payments</small></div><div class="referral-metric coral"><span>Programme rate</span><strong>${referral.rate}%</strong><small>Set by Skill Up Hub</small></div></div>
-    <div class="learner-grid referral-activity-grid">${panel("Referral activity", "Registrations and verified course purchases", `<div class="activity-list">${history || empty("No registrations yet.", "Share your referral link to get started.")}</div>`)}
+    <div class="referral-metrics"><div class="referral-metric"><span>Registrations</span><strong>${referral.registrations}</strong><small>Accounts attributed to your link</small></div><div class="referral-metric violet"><span>Verified purchases</span><strong>${referral.conversions}</strong><small>Eligible purchases made by referred learners</small></div><div class="referral-metric lime"><span>Available balance</span><strong>${learnerMoney(referral.commission)}</strong><small>Available for withdrawal</small></div><div class="referral-metric coral"><span>Commission rate</span><strong>${referral.rate}%</strong><small>Earned on verified purchases</small></div></div>
+    <div class="learner-grid referral-activity-grid">${panel("Referral activity", "Historical registrations and purchases", `<div class="activity-list">${history || empty("No registrations yet.", "Share your referral link to get started.")}</div>`)}
     ${panel("Commission & payouts", "Manual bank-transfer withdrawals", `<div class="referral-payout-grid"><form data-learner-form="payout-account"><h3>Bank account details</h3><div class="learner-field"><label for="payout-account-name">Account holder name</label><input id="payout-account-name" name="account_holder_name" required minlength="2" maxlength="120" autocomplete="name" value="${escapeLearner(account.account_holder_name || "")}"></div><div class="learner-field"><label for="payout-bank-name">Bank name</label><input id="payout-bank-name" name="bank_name" required minlength="2" maxlength="120" value="${escapeLearner(account.bank_name || "")}"></div><div class="learner-field"><label for="payout-account-number">Account number</label><input id="payout-account-number" name="account_number" type="text" inputmode="numeric" pattern="[0-9]{6,20}" minlength="6" maxlength="20" autocomplete="off" required value="${escapeLearner(savedAccountNumber)}"></div><button class="learner-button learner-button-soft" type="submit">Save bank details</button></form><div><h3>Request a withdrawal</h3><p class="referral-rewards-note">${withdrawalDescription}</p><div class="referral-available-balance"><span>Available balance</span><strong>${learnerMoney(referral.commission)}</strong><small>Total earned: ${learnerMoney(referral.earned)} · no minimum withdrawal</small></div><form data-learner-form="referral-withdrawal"><div class="learner-field"><label for="withdrawal-amount">Amount (NGN)</label><input id="withdrawal-amount" name="amount" type="number" inputmode="decimal" min="0.01" max="${referral.commission.toFixed(2)}" step="0.01" required ${!referral.payoutAccount || referral.commission <= 0 ? "disabled" : ""}></div><button class="learner-button learner-button-primary" type="submit" ${!referral.payoutAccount || referral.commission <= 0 ? "disabled" : ""}>Request bank transfer</button></form></div></div><div class="referral-withdrawals-heading"><h3>Withdrawal history</h3>${button("Refresh", "refresh-referrals", "", "soft")}</div><div class="activity-list">${withdrawalRows || empty("No withdrawal requests yet.")}</div><p class="referral-rewards-note">Requests are reviewed by an administrator. A request reserves that amount until it is marked paid or rejected; the app does not initiate transfers automatically.</p>`)}</div>`;
 }
 
 function renderProfile() {
   const profile = learnerState.profile;
-  const purchases = learnerState.purchases.filter((purchase) => purchase.status === "Successful").map((purchase) => `<div class="activity-row"><span class="activity-icon">▤</span><div class="activity-copy"><strong>${escapeLearner(purchase.plan === "bundle" ? "All-course access" : getCourse(purchase.courseId)?.title || "Course")}</strong><small>${learnerDate(purchase.purchasedAt)} · ${escapeLearner(purchase.receipt)}</small></div><strong>${learnerMoney(purchase.amount)}</strong></div>`).join("");
+  const purchases = learnerState.purchases.filter((purchase) => purchase.status === "Successful").map((purchase) => `<div class="activity-row"><span class="activity-icon">▤</span><div class="activity-copy"><strong>${escapeLearner(purchase.plan === "bundle" ? "All-course access" : getCourse(purchase.courseId)?.title || "Course")}</strong><small>${learnerDate(purchase.purchasedAt)} · ${escapeLearner(purchase.receipt)}</small></div><strong>${learnerMoneyInCurrency(purchase.amount, purchase.currency || "NGN")}</strong></div>`).join("");
   const verifiedFactor = securityCenter.factors.find((factor) => factor.factor_type === "totp" && factor.status === "verified");
   const preferences = [
     ["product_email", "Product and learning emails", "Learning updates and account-related product messages."],
@@ -785,14 +1158,7 @@ function ensureSecurityCenterLoaded() {
       const { data: sessionData, error: sessionError } = await supabaseClient.client.auth.getSession();
       if (sessionError) throw sessionError;
       securityCenter.session = sessionData.session;
-      try {
-        if (!supabaseClient.client.auth.mfa?.listFactors) throw new Error("Two-factor authentication is not supported by the current account service.");
-        const { data, error } = await supabaseClient.client.auth.mfa.listFactors();
-        if (error) throw error;
-        securityCenter.factors = data?.all || data?.totp || [];
-      } catch (error) {
-        securityCenter.mfaError = error.message || "Two-factor authentication status could not be loaded.";
-      }
+      await ensureMfaFactorsLoaded();
       await refreshPrivacyCenter();
       securityCenter.loaded = true;
       if (supabaseClient.subscribePrivacyCenter) {
@@ -828,6 +1194,29 @@ function ensureSecurityCenterLoaded() {
   return securityLoadPromise;
 }
 
+function ensureMfaFactorsLoaded() {
+  if (securityCenter.factorsLoaded) return Promise.resolve();
+  if (mfaFactorsLoadPromise) return mfaFactorsLoadPromise;
+  mfaFactorsLoadPromise = (async () => {
+    try {
+      if (!supabaseClient.client.auth.mfa?.listFactors) {
+        throw new Error("Two-factor authentication is not supported by the current account service.");
+      }
+      const { data, error } = await supabaseClient.client.auth.mfa.listFactors();
+      if (error) throw error;
+      securityCenter.factors = data?.all || data?.totp || [];
+      securityCenter.factorsLoaded = true;
+      securityCenter.mfaError = "";
+    } catch (error) {
+      securityCenter.mfaError = error.message || "Two-factor authentication status could not be loaded.";
+    } finally {
+      mfaFactorsLoadPromise = null;
+      if (securityCenter.factorsLoaded) updateLearnerMfaReminder();
+    }
+  })();
+  return mfaFactorsLoadPromise;
+}
+
 function findLearnerCertificate(id) {
   for (const course of learnerState.courses) {
     const progress = getProgress(course.id);
@@ -837,6 +1226,7 @@ function findLearnerCertificate(id) {
 }
 
 function renderLearnerView() {
+  stopDropboxPlaybackTracking();
   if (activeLearnerView === "profile" && !securityCenter.loaded && !securityCenter.loading) void ensureSecurityCenterLoaded();
   if (activeLearnerView === "referrals" && !referralCenter.summary && !referralCenter.loading) void ensureReferralCenterLoaded();
   document.querySelector("#learner-current-page").textContent = learnerViews[activeLearnerView] || "Course lessons";
@@ -858,11 +1248,29 @@ function renderLearnerView() {
   }[activeLearnerView];
   if (!renderer) {
     activeLearnerView = "dashboard";
-    learnerContent.innerHTML = renderDashboard();
+    learnerContent.innerHTML = `${renderLearnerMfaReminder()}${renderDashboard()}`;
     return;
   }
-  learnerContent.innerHTML = renderer();
+  learnerContent.innerHTML = `${renderLearnerMfaReminder()}${renderer()}`;
+  startDropboxPlaybackTracking();
+}
 
+function renderLearnerMfaReminder() {
+  const verifiedFactor = securityCenter.factors.find((factor) =>
+    factor.factor_type === "totp" && factor.status === "verified"
+  );
+  if (!securityCenter.factorsLoaded || verifiedFactor) return "";
+  return `<aside class="learner-mfa-reminder" aria-label="Account security reminder"><div><strong>Protect your account with 2FA</strong><p>Set up an authenticator app to add an extra layer of security.</p></div><button class="learner-button learner-button-primary" type="button" data-action="enable-mfa">Set up 2FA</button></aside>`;
+}
+
+function updateLearnerMfaReminder() {
+  const existing = learnerContent.querySelector(".learner-mfa-reminder");
+  const reminder = renderLearnerMfaReminder();
+  if (!reminder) {
+    existing?.remove();
+    return;
+  }
+  if (!existing) learnerContent.insertAdjacentHTML("afterbegin", reminder);
 }
 
 function navigateLearner(view) {
@@ -876,6 +1284,7 @@ function navigateLearner(view) {
 }
 
 function openLearnerModal(title, content) {
+  stopDropboxPlaybackTracking();
   previousModalFocus = document.activeElement;
   document.querySelector("#learner-modal-title").textContent = title;
   learnerModalBody.innerHTML = content;
@@ -885,35 +1294,57 @@ function openLearnerModal(title, content) {
 }
 
 function closeLearnerModal() {
+  stopDropboxPlaybackTracking();
   learnerModal.hidden = true;
   document.body.style.overflow = "";
   learnerModalBody.replaceChildren();
   previousModalFocus?.focus?.();
 }
 
+function stopDropboxPlaybackTracking() {
+  if (dropboxProgressTimer !== null) {
+    window.clearInterval(dropboxProgressTimer);
+    dropboxProgressTimer = null;
+  }
+  const video = learnerContent.querySelector("video[data-dropbox-course-id]")
+    || learnerModalBody.querySelector("video[data-dropbox-course-id]");
+  if (video) {
+    void saveDropboxPlaybackProgress(video.dataset.dropboxCourseId, video.dataset.dropboxLessonId, video);
+  }
+}
+
+function startDropboxPlaybackTracking() {
+  const video = learnerContent.querySelector("video[data-dropbox-player]");
+  if (!video) return;
+  const courseId = video.dataset.dropboxCourseId;
+  const lessonId = video.dataset.dropboxLessonId;
+  const status = video.parentElement.querySelector("[data-dropbox-video-status]");
+  const progress = (dropboxProgressByCourse.get(courseId) || []).find((item) => item.lesson_id === lessonId);
+  video.addEventListener("loadedmetadata", () => {
+    if (progress?.last_position_seconds > 0 && progress.last_position_seconds < video.duration - 5) {
+      video.currentTime = progress.last_position_seconds;
+    }
+    if (status) status.textContent = "";
+  }, { once: true });
+  video.addEventListener("error", () => {
+    if (status) status.textContent = "Video playback failed. Refresh the secure lesson link and try again.";
+  });
+  let lastSavedAt = 0;
+  const saveProgress = () => {
+    const time = Math.floor(video.currentTime);
+    if (time - lastSavedAt < 15 && !video.paused && !video.ended) return;
+    lastSavedAt = time;
+    void saveDropboxPlaybackProgress(courseId, lessonId, video);
+  };
+  video.addEventListener("timeupdate", saveProgress);
+  video.addEventListener("pause", saveProgress);
+  video.addEventListener("ended", saveProgress);
+  dropboxProgressTimer = window.setInterval(saveProgress, 15000);
+}
+
 function addActivity(icon, tone, title, detail) {
   learnerState.activities.unshift({ icon, tone, title, detail, date: learnerDay() });
   learnerState.activities = learnerState.activities.slice(0, 30);
-}
-
-function addToCart(courseId) {
-  const course = getCourse(courseId);
-  if (!course || (course.status !== "Published" && !ownsCourse(course.id))) { notify("This course is not currently available.", "error"); return; }
-  if (ownsCourse(courseId)) { notify("This course is already in your learning library."); closeLearnerModal(); return; }
-  if (!learnerState.cart.includes(courseId)) saveLearnerState(() => { learnerState.cart.push(courseId); }, `${course.title} added to your basket.`);
-  closeLearnerModal();
-  if (activeLearnerView === "catalog") renderLearnerView();
-}
-
-function checkoutModal() {
-  const cartCourses = learnerState.cart.map(getCourse).filter((course) => course && !ownsCourse(course.id));
-  const pendingIds = new Set(learnerState.enrollmentRequests.filter((request) => request.status === "Pending").map((request) => request.course_id));
-  const cartRows = cartCourses.map((course) => `<div class="activity-row"><div class="activity-copy"><strong>${escapeLearner(course.title)}</strong><small>${learnerMoney(course.price)}</small></div>${pendingIds.has(course.id) ? badge("Request pending", "pending") : button("Remove", "remove-cart", course.id)}</div>`).join("");
-  const requestRows = learnerState.enrollmentRequests.slice(0, 5).map((request) => {
-    const course = getCourse(request.course_id);
-    return `<div class="activity-row"><div class="activity-copy"><strong>${escapeLearner(course?.title || "Course")}</strong><small>Requested ${learnerDate(request.requested_at?.slice(0, 10))}</small></div>${badge(request.status, request.status === "Pending" ? "pending" : "")}</div>`;
-  }).join("");
-  openLearnerModal("Course enrollment", `<div class="learner-notice"><span>ⓘ</span><div>This sends an enrollment request to the administrators. Course access is granted only after they verify payment and approve it. Online payment is not connected.</div></div><h3 class="section-title">Your basket</h3><div class="activity-list">${cartRows || empty("Your basket is empty.")}</div><div class="modal-actions"><button class="learner-button learner-button-soft" type="button" data-close-learner-modal>Close</button><button class="learner-button learner-button-primary" type="button" data-action="request-enrollment"${cartCourses.some((course) => !pendingIds.has(course.id)) ? "" : " disabled"}>Request enrollment</button></div><h3 class="section-title">Request history</h3><div class="activity-list">${requestRows || empty("No enrollment requests yet.")}</div>`);
 }
 
 function assignmentModal(course) {
@@ -933,7 +1364,7 @@ function showAnnouncements() {
 }
 
 function exportPurchases() {
-  const rows = [["Plan", "Purchased on", "Amount NGN", "Status", "Receipt"], ...learnerState.purchases.map((purchase) => [purchase.plan === "bundle" ? "All-course access" : getCourse(purchase.courseId)?.title || "Course", purchase.purchasedAt, purchase.amount, purchase.status, purchase.receipt])];
+  const rows = [["Plan", "Purchased on", "Amount", "Currency", "Status", "Receipt"], ...learnerState.purchases.map((purchase) => [purchase.plan === "bundle" ? "All-course access" : getCourse(purchase.courseId)?.title || "Course", purchase.purchasedAt, purchase.amount, purchase.currency || "NGN", purchase.status, purchase.receipt])];
   const quote = (value) => `"${String(value ?? "").replace(/"/g, '""')}"`;
   const blob = new Blob(["\ufeff", rows.map((row) => row.map(quote).join(",")).join("\r\n")], { type: "text/csv;charset=utf-8" });
   const url = URL.createObjectURL(blob);
@@ -992,6 +1423,7 @@ async function refreshMfaFactors() {
   const { data, error } = await supabaseClient.client.auth.mfa.listFactors();
   if (error) throw error;
   securityCenter.factors = data?.all || data?.totp || [];
+  securityCenter.factorsLoaded = true;
   securityCenter.mfaError = "";
   renderLearnerView();
 }
@@ -1053,46 +1485,40 @@ async function handleLearnerAction(action, id, element) {
     case "navigate-certificates": closeLearnerModal(); navigateLearner("certificates"); break;
     case "navigate-profile": navigateLearner("profile"); break;
     case "navigate-referrals": navigateLearner("referrals"); break;
+    case "pay-course": closeLearnerModal(); await startCoursePayment("course", id, element); break;
+    case "pay-selected-course": await startCoursePayment("course", billingCourseId, element); break;
+    case "pay-all-courses": await startCoursePayment("bundle", "", element); break;
     case "open-learning-course": closeLearnerModal(); await accessCourse(id); break;
-    case "course-details": if (course) courseDetails(course); break;
-    case "pay-selected-course": {
-      const selectedCourseId = learnerContent.querySelector("[data-billing-course]")?.value;
-      if (!selectedCourseId) {
-        notify("Select a course with full access available.", "error");
+    case "open-dropbox-lesson": await openDropboxLesson(element.dataset.courseId, id); break;
+    case "retry-dropbox-content": {
+      const courseId = element.dataset.courseId;
+      const key = dropboxContentKey(courseId, id);
+      dropboxContentByLesson.delete(key);
+      void loadDropboxContentLink(courseId, id, true);
+      break;
+    }
+    case "toggle-dropbox-bookmark": {
+      const courseId = element.dataset.courseId;
+      if (!allDropboxLessons(courseId).some((lesson) => lesson.id === id)) {
+        notify("This Dropbox lesson is no longer available.", "error");
         break;
       }
-      await startCoursePayment(selectedCourseId, element);
+      const wasBookmarked = isDropboxBookmarked(courseId, id);
+      void saveLearnerState(() => {
+        const bookmarks = learnerState.dropboxBookmarks || [];
+        learnerState.dropboxBookmarks = wasBookmarked
+          ? bookmarks.filter((bookmark) => bookmark.courseId !== courseId || bookmark.lessonId !== id)
+          : [...bookmarks, { courseId, lessonId: id }];
+      }, wasBookmarked ? "Bookmark removed." : "Lesson bookmarked.");
       break;
     }
-    case "pay-all-courses": await startBundlePayment(element); break;
-    case "add-to-cart": addToCart(id); break;
-    case "open-cart": checkoutModal(); break;
-    case "remove-cart":
-      saveLearnerState(() => { learnerState.cart = learnerState.cart.filter((item) => item !== id); }, "Course removed from basket.");
-      checkoutModal();
+    case "retry-dropbox-lessons":
+      dropboxLessonsByCourse.delete(id);
+      dropboxProgressByCourse.delete(id);
+      void loadDropboxLessons(id, true);
+      renderLearnerView();
       break;
-    case "request-enrollment": {
-      const pendingIds = new Set(learnerState.enrollmentRequests.filter((request) => request.status === "Pending").map((request) => request.course_id));
-      const requestedCourses = learnerState.cart.map(getCourse).filter((item) => item && !ownsCourse(item.id) && !pendingIds.has(item.id));
-      if (!requestedCourses.length) {
-        notify("Add a course to your basket before requesting enrollment.", "error");
-        return;
-      }
-      const requests = requestedCourses.map((item) => ({
-        id: `ENR-${Date.now()}-${item.id}`,
-        user_id: LEARNER_ID,
-        course_id: item.id,
-        status: "Pending",
-        requested_at: new Date().toISOString()
-      }));
-      const saved = await saveLearnerState(() => {
-        learnerState.enrollmentRequests = [...requests, ...learnerState.enrollmentRequests];
-        learnerState.cart = learnerState.cart.filter((courseId) => !requestedCourses.some((item) => item.id === courseId));
-        addActivity("▤", "violet", "Enrollment requested", requestedCourses.map((item) => item.title).join(", "));
-      }, "Enrollment request saved to your account. No payment was made.");
-      if (saved) closeLearnerModal();
-      break;
-    }
+    case "course-details": if (course) courseDetails(course); break;
     case "toggle-lesson": updateCourseProgress(id, Number(element.dataset.lesson), element.getAttribute("aria-pressed") !== "true"); break;
     case "assignment": if (course && ownsCourse(id)) assignmentModal(course); else notify("Enroll in this course to submit its assignment.", "error"); break;
     case "quiz": if (course && ownsCourse(id)) quizModal(course); else notify("Enroll in this course to access quizzes.", "error"); break;
@@ -1145,22 +1571,44 @@ async function handleLearnerAction(action, id, element) {
 }
 
 function openCertificate(course, progress) {
-  const verifyURL = verificationURL(progress.certificateId);
-  openLearnerModal("Course certificate", `<div class="certificate-tile" style="text-align:center;padding:25px"><span class="certificate-seal" style="margin-inline:auto">✦</span><p style="letter-spacing:1px;font-size:12px;font-weight:700;color:#9a8b48">CERTIFICATE OF COMPLETION</p><h3 style="font-size:17px">Awarded to ${escapeLearner(learnerState.profile.name)}</h3><p>For successfully completing<br><strong>${escapeLearner(course.title)}</strong></p><p>Instructor: ${escapeLearner(course.instructor)} · ${learnerDate(learnerDay())}</p><p>Verification code: <strong>${escapeLearner(progress.certificateId)}</strong></p></div><div class="learner-notice" style="margin-top:10px"><span>ⓘ</span><div>This preview is saved in your learner account, but is not an official credential. Public verification is not connected.</div></div><div class="modal-actions"><button class="learner-button learner-button-soft" data-action="share-certificate" data-id="${escapeLearner(course.id)}">Copy verification link</button><button class="learner-button learner-button-primary" data-action="download-certificate" data-id="${escapeLearner(course.id)}">Download certificate</button></div>`);
+  openLearnerModal("Course certificate", `<div class="course-certificate">${certificateMarkup(course, progress)}</div><div class="learner-notice" style="margin-top:10px"><span>ⓘ</span><div>This certificate is a course-completion record, not an accredited credential. Public verification is not connected.</div></div><div class="modal-actions"><button class="learner-button learner-button-soft" data-action="share-certificate" data-id="${escapeLearner(course.id)}">Copy verification link</button><button class="learner-button learner-button-primary" data-action="download-certificate" data-id="${escapeLearner(course.id)}">Print / Save as PDF</button></div>`);
+}
+
+function certificateMarkup(course, progress) {
+  const completedActivity = learnerState.activities.find((activity) =>
+    activity.title === "Course completed" && activity.detail === course.title
+  );
+  const completedOn = learnerDate(String(progress.completedAt || completedActivity?.date || learnerDay()).slice(0, 10));
+  return `<svg class="certificate-corner certificate-corner-top" viewBox="0 0 350 220" aria-hidden="true"><path fill="#f2a10b" d="M0 0h350C260 56 94 49 0 220z"/><path fill="#075240" d="M0 0h310C232 48 78 53 0 194z"/></svg>
+    <svg class="certificate-corner certificate-corner-bottom" viewBox="0 0 350 220" aria-hidden="true"><path fill="#f2a10b" d="M0 0h350C260 56 94 49 0 220z"/><path fill="#075240" d="M0 0h310C232 48 78 53 0 194z"/></svg>
+    <span class="certificate-bracket certificate-bracket-top" aria-hidden="true"></span><span class="certificate-bracket certificate-bracket-bottom" aria-hidden="true"></span>
+    <div class="certificate-content"><div class="certificate-brand-mark">SKILL<br>UP HUB</div>
+      <p class="certificate-heading">Certificate</p><p class="certificate-subheading">of achievement</p>
+      <p class="certificate-presented">Proudly presented to</p><h2 class="certificate-recipient">${escapeLearner(learnerState.profile.name)}</h2>
+      <p class="certificate-description">For successfully completing the course</p><h3 class="certificate-course-name">${escapeLearner(course.title)}</h3>
+      <p class="certificate-description">With dedication and commitment to continued learning and professional growth.</p>
+      <div class="certificate-footer"><div class="certificate-signature"><strong>${escapeLearner(course.instructor || "Skill Up Hub")}</strong><span>Course instructor</span></div>
+        <div class="certificate-medallion" aria-label="Course achievement"><span>✦</span><strong>SKILL<br>ACHIEVED</strong></div>
+        <div class="certificate-date"><strong>${escapeLearner(completedOn)}</strong><span>Date awarded</span></div></div>
+      <p class="certificate-id">Certificate ID · ${escapeLearner(progress.certificateId)}</p><p class="certificate-disclaimer">Course completion record · not an accredited credential</p>
+    </div>`;
 }
 
 function downloadCertificate(courseId) {
   const course = getCourse(courseId);
   const progress = course && getProgress(courseId);
   if (!course || !progress.completed || !progress.certificateId) return;
-  const text = `SKILL UP HUB CERTIFICATE OF COMPLETION\n\nAwarded to: ${learnerState.profile.name}\nCourse: ${course.title}\nInstructor: ${course.instructor}\nCompleted: ${learnerDate(learnerDay())}\nVerification code: ${progress.certificateId}\n\nPREVIEW — not an official credential.`;
-  const url = URL.createObjectURL(new Blob([text], { type: "text/plain;charset=utf-8" }));
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = `${course.title.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-demo-certificate.txt`;
-  link.click();
-  URL.revokeObjectURL(url);
-  notify("Demo certificate file downloaded.");
+  const printWindow = window.open("", "_blank");
+  if (!printWindow) {
+    notify("Allow pop-ups to print or save your certificate as a PDF.", "error");
+    return;
+  }
+  printWindow.opener = null;
+  printWindow.document.open();
+  printWindow.document.write(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Course certificate</title><style>
+    @page{size:A4 landscape;margin:12mm}*{box-sizing:border-box}html,body{margin:0}body{font-family:Arial,sans-serif;color:#202b27}.course-certificate{position:relative;isolation:isolate;display:grid;min-height:180mm;place-items:center;overflow:hidden;border:1px solid #e8e2d5;background:#fff;text-align:center}.certificate-corner{position:absolute;z-index:-1;width:36%;height:34%}.certificate-corner-top{top:0;left:0}.certificate-corner-bottom{right:0;bottom:0;transform:rotate(180deg)}.certificate-bracket{position:absolute;width:22mm;height:22mm;border-color:#1d211f;border-style:double;border-width:2px}.certificate-bracket-top{top:5mm;right:5mm;border-right:0;border-bottom:0}.certificate-bracket-bottom{bottom:5mm;left:5mm;border-top:0;border-right:0}.certificate-content{width:82%;padding:10mm 0}.certificate-brand-mark{display:grid;width:19mm;height:19mm;place-content:center;margin:0 auto 2mm;border-radius:50%;background:#075240;color:white;font-size:8pt;line-height:1.2}.certificate-heading{margin:0;font-family:Georgia,serif;font-size:32pt;line-height:1;text-transform:uppercase}.certificate-subheading{margin:1mm 0 6mm;color:#075240;font-size:11pt;font-weight:bold;text-transform:uppercase}.certificate-presented{margin:0 0 2mm;font-family:Georgia,serif;font-size:15pt;text-transform:uppercase}.certificate-recipient{margin:0 auto 3mm;padding:0 5mm 2mm;border-bottom:1px dotted #59645d;color:#075240;font-family:Georgia,serif;font-size:27pt;font-style:italic;font-weight:400}.certificate-description{margin:2mm auto;color:#68736c;font-size:10pt}.certificate-course-name{margin:2mm auto;font-family:Georgia,serif;font-size:17pt}.certificate-footer{display:grid;grid-template-columns:1fr 30mm 1fr;align-items:center;gap:12mm;margin:9mm auto 0}.certificate-signature,.certificate-date{display:grid;gap:2mm;padding-top:3mm;border-top:1px dotted #59645d}.certificate-signature strong,.certificate-date strong{font-family:Georgia,serif;font-size:12pt}.certificate-signature span,.certificate-date span{font-size:9pt;font-weight:bold;text-transform:uppercase}.certificate-medallion{display:grid;width:25mm;height:25mm;place-content:center;border:4px double #075240;border-radius:50%;background:#fffaf0;color:#075240}.certificate-medallion span{font-size:17pt}.certificate-medallion strong{font-size:7pt;line-height:1.1}.certificate-id{margin:5mm 0 0;color:#68736c;font-size:8pt;letter-spacing:.5pt}.certificate-disclaimer{margin:2mm 0 0;color:#68736c;font-size:7pt}@media print{body{-webkit-print-color-adjust:exact;print-color-adjust:exact}}
+    </style></head><body><main class="course-certificate">${certificateMarkup(course, progress)}</main><script>window.addEventListener("load",()=>{window.focus();window.print()})</script></body></html>`);
+  printWindow.document.close();
 }
 
 function shareCertificate(courseId) {
@@ -1426,43 +1874,55 @@ document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") learnerSidebar.classList.remove("open");
 });
 
-async function completeCoursePaymentFromCallback() {
+async function handleCoursePaymentCallback() {
   const parameters = new URLSearchParams(window.location.search);
   if (!["course", "bundle"].includes(parameters.get("payment")) || parameters.get("action") !== "verify") return;
-  const reference = parameters.get("reference") || parameters.get("trxref");
+  const reference = parameters.get("reference") || parameters.get("trxref") || "";
+  const cleanUrl = new URL(window.location.href);
+  ["payment", "action", "reference", "trxref"].forEach((key) => cleanUrl.searchParams.delete(key));
+  window.history.replaceState(null, "", `${cleanUrl.pathname}${cleanUrl.search}${cleanUrl.hash}`);
   if (!reference) {
-    notify("Paystack did not return a payment reference. No course access was changed.", "error");
+    notify("Paystack returned without a payment reference. If you were charged, contact support.", "error");
     return;
   }
   try {
-    const payment = await supabaseClient.verifyCoursePayment(reference);
-    [courseAccess, courseBundleAccess] = await Promise.all([
+    const result = await supabaseClient.verifyCoursePayment(reference);
+    if (result.status !== "Successful") throw new Error("Paystack has not confirmed this payment.");
+    const [savedCourseAccess, savedBundleAccess, savedLearner] = await Promise.all([
       supabaseClient.loadCourseAccess(),
-      supabaseClient.loadCourseBundleAccess()
+      supabaseClient.loadCourseBundleAccess(),
+      supabaseClient.loadWorkspace(`learner:${LEARNER_ID}`)
     ]);
-    const savedPurchase = {
-      courseId: payment.courseId,
-      plan: payment.plan,
-      purchasedAt: new Date().toISOString(),
-      amount: Number(payment.amount),
-      status: "Successful",
-      receipt: payment.reference,
-      method: "Paystack"
-    };
-    const purchaseIndex = learnerState.purchases.findIndex((item) => item.receipt === payment.reference);
-    if (purchaseIndex < 0) learnerState.purchases.push(savedPurchase);
-    else learnerState.purchases[purchaseIndex] = { ...learnerState.purchases[purchaseIndex], ...savedPurchase };
-    const cleanUrl = new URL(window.location.href);
-    ["payment", "action", "reference", "trxref"].forEach((key) => cleanUrl.searchParams.delete(key));
-    window.history.replaceState(null, "", `${cleanUrl.pathname}${cleanUrl.search}${cleanUrl.hash}`);
-    certificateFocus = payment.courseId || "";
-    activeLearnerView = payment.plan === "bundle" ? "catalog" : "course";
+    courseAccess = savedCourseAccess;
+    courseBundleAccess = savedBundleAccess;
+    learnerState.purchases = Array.isArray(savedLearner?.purchases) ? savedLearner.purchases : learnerState.purchases;
+    if (result.plan === "course" && result.courseId) {
+      certificateFocus = result.courseId;
+      activeLearnerView = "course";
+    } else {
+      activeLearnerView = "learning";
+    }
     renderLearnerView();
-    notify(payment.plan === "bundle"
-      ? "Payment confirmed. All current and future published courses are unlocked."
-      : `Payment confirmed. Full access to ${getCourse(payment.courseId)?.title || "the course"} is unlocked.`);
+    notify("Payment verified. Your course access is now active.");
   } catch (error) {
-    notify(`Could not verify the course payment: ${error.message}. Keep your Paystack reference: ${reference}`, "error");
+    if (error?.paymentConfirmed === true) {
+      try {
+        const [savedCourseAccess, savedBundleAccess, savedLearner] = await Promise.all([
+          supabaseClient.loadCourseAccess(),
+          supabaseClient.loadCourseBundleAccess(),
+          supabaseClient.loadWorkspace(`learner:${LEARNER_ID}`)
+        ]);
+        courseAccess = savedCourseAccess;
+        courseBundleAccess = savedBundleAccess;
+        learnerState.purchases = Array.isArray(savedLearner?.purchases) ? savedLearner.purchases : learnerState.purchases;
+        renderLearnerView();
+        notify(`${error.message} Reference: ${reference}.`, "error");
+      } catch (refreshError) {
+        notify(`${error.message} Learner access could not be refreshed: ${refreshError.message}. Reference: ${reference}.`, "error");
+      }
+      return;
+    }
+    notify(`Could not verify your payment: ${error.message}. If you were charged, contact support with reference ${reference}.`, "error");
   }
 }
 
@@ -1473,5 +1933,6 @@ if (certificateQuery) {
   if (!found) window.setTimeout(() => notify("This verification code does not match a completed course in your learner account.", "error"), 100);
 }
 renderLearnerView();
-void completeCoursePaymentFromCallback();
+void ensureMfaFactorsLoaded();
+void handleCoursePaymentCallback();
 })();

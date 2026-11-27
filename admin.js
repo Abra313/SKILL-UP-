@@ -23,7 +23,6 @@ const pageNames = {
   security: "Security & Privacy"
 };
 const COURSE_INSTRUCTOR = "Skill Up Hub Team";
-const COURSE_ACCESS_PRICE_NGN = 5000;
 const COURSE_MATERIAL_TYPES = new Set(["video/mp4", "video/quicktime", "video/webm", "application/pdf"]);
 const COURSE_VIDEO_LIMIT = 512 * 1024 * 1024;
 const COURSE_PDF_LIMIT = 25 * 1024 * 1024;
@@ -133,7 +132,7 @@ const initialState = () => ({
     { id: "ACT-01", message: "Course published: UI/UX Design", by: "Site Admin", date: day(0) },
     { id: "ACT-03", message: "New mentorship session scheduled", by: "Ada Okafor", date: day(-1) }
   ],
-  settings: { gateway: "Paystack (demo)", emailNotifications: true, maintenanceMode: false },
+  settings: { gateway: "Payments paused", emailNotifications: true, maintenanceMode: false },
   audit: [{ id: "LOG-001", action: "Sample workspace initialized", by: "Site Admin", date: day(0) }]
 });
 
@@ -155,7 +154,7 @@ async function readData(source, learnerWorkspaces) {
   }
   loaded.courses = loaded.courses.map((course) => ({
     ...course,
-    price: COURSE_ACCESS_PRICE_NGN,
+    price: 0,
     instructor: COURSE_INSTRUCTOR
   }));
   removedSeedRecords = removeSeedRecords(loaded);
@@ -297,6 +296,7 @@ async function readData(source, learnerWorkspaces) {
       courseId: payment.plan === "bundle" ? "ALL_COURSES" : payment.course_id,
       plan: payment.plan || "course",
       amount: Number(payment.amount_kobo) / 100,
+      currency: payment.currency,
       fee: 0,
       status,
       date: payment.created_at?.slice(0, 10) || day(0),
@@ -463,6 +463,14 @@ let activeView = "dashboard";
 let chartRange = "week";
 let activeFilters = { search: "", status: "All" };
 let modalPreviousFocus = null;
+let dropboxSyncStatus = null;
+let dropboxLessons = [];
+let dropboxStatusError = "";
+let dropboxContentLoading = false;
+let dropboxContentLoaded = false;
+let dropboxContentPromise = null;
+let dropboxConnectInProgress = false;
+let dropboxSyncInProgress = false;
 let privacyRequests = [];
 let privacyRequestsError = "";
 let privacyRequestsRealtimeError = "";
@@ -480,6 +488,7 @@ let adminPrivacyPreferencesLoading = true;
 let adminPrivacyPreferencesError = "";
 let adminSecuritySession = null;
 let adminSecurityFactors = [];
+let adminSecurityFactorsLoaded = false;
 let adminSecurityLoading = true;
 let adminSecurityError = "";
 let adminSecurityMfaMessage = "";
@@ -497,7 +506,9 @@ let persistRevision = 0;
 function publicWorkspace(workspace) {
   return {
     catalogInitialized: true,
-    courses: workspace.courses.filter((item) => item.status === "Published"),
+    courses: workspace.courses.filter((item) =>
+      item.dropboxManaged === true && item.status === "Published"
+    ),
     jobs: workspace.jobs.filter((item) => item.status === "Published"),
     resources: workspace.resources.filter((item) => item.status === "Published"),
     announcements: workspace.announcements.filter((item) => item.status === "Published"),
@@ -640,8 +651,8 @@ async function remapLearnerCourseProgress(courseId, indexMap, moduleCount) {
   }
 }
 
-async function removeUnreferencedCourseMedia(paths, videoIds = []) {
-  if (!paths.length && !videoIds.length) return { deletedPaths: 0, deletedVideoIds: 0 };
+async function removeUnreferencedCourseMedia(paths) {
+  if (!paths.length) return { deletedPaths: 0 };
   const [adminWorkspace, publicWorkspaceData] = await Promise.all([
     supabaseClient.loadWorkspace("admin"),
     supabaseClient.loadWorkspace("public")
@@ -650,64 +661,12 @@ async function removeUnreferencedCourseMedia(paths, videoIds = []) {
     .flatMap((course) => (Array.isArray(course.moduleMaterials) ? course.moduleMaterials : []))
     .filter(Boolean);
   const referencedPaths = new Set(referencedMaterials.map((material) => material.path).filter(Boolean));
-  const referencedVideoIds = new Set(referencedMaterials.map((material) => material.videoId).filter(Boolean));
   const unreferencedPaths = paths.filter((path) => !referencedPaths.has(path));
-  const unreferencedVideoIds = videoIds.filter((videoId) => !referencedVideoIds.has(videoId));
-  await Promise.all([
-    supabaseClient.removeCourseMaterials(unreferencedPaths),
-    supabaseClient.removeBunnyVideos(unreferencedVideoIds)
-  ]);
-  if (unreferencedPaths.length !== paths.length || unreferencedVideoIds.length !== videoIds.length) {
+  await supabaseClient.removeCourseMaterials(unreferencedPaths);
+  if (unreferencedPaths.length !== paths.length) {
     notify("Some uploaded files were kept because a saved course workspace still references them. Refresh the course and try again.", "error");
   }
-  return { deletedPaths: unreferencedPaths.length, deletedVideoIds: unreferencedVideoIds.length };
-}
-
-async function uploadBunnyVideo(file, onProgress) {
-  const tusClient = window.tus;
-  if (!tusClient?.Upload) throw new Error("The resumable Bunny uploader could not be loaded. Refresh the page and try again.");
-  const credentials = await supabaseClient.createBunnyUpload(file.name, file.type, file.size);
-  if (!credentials?.videoId || !credentials?.libraryId || !credentials?.signature || !credentials?.expirationTime) {
-    throw new Error("Bunny Stream returned incomplete upload credentials.");
-  }
-  try {
-    await new Promise((resolve, reject) => {
-      const upload = new tusClient.Upload(file, {
-        endpoint: "https://video.bunnycdn.com/tusupload",
-        chunkSize: 16 * 1024 * 1024,
-        retryDelays: [0, 3000, 5000, 10000, 20000, 60000],
-        headers: {
-          AuthorizationSignature: credentials.signature,
-          AuthorizationExpire: String(credentials.expirationTime),
-          VideoId: credentials.videoId,
-          LibraryId: credentials.libraryId
-        },
-        metadata: { filetype: file.type, title: file.name },
-        onShouldRetry: (error) => {
-          const status = error.originalResponse?.getStatus();
-          return !(status >= 400 && status < 500 && status !== 409 && status !== 423);
-        },
-        onError: (error) => {
-          const status = error.originalResponse?.getStatus();
-          reject(new Error(status
-            ? `Bunny resumable upload failed (HTTP ${status}): ${error.message}`
-            : `Bunny resumable upload failed: ${error.message}`));
-        },
-        onProgress: (uploaded, total) => onProgress(Math.round((uploaded / total) * 100)),
-        onSuccess: resolve
-      });
-      upload.start();
-    });
-  } catch (uploadError) {
-    try {
-      await supabaseClient.removeBunnyVideos([credentials.videoId]);
-    } catch (cleanupError) {
-      const message = uploadError instanceof Error ? uploadError.message : String(uploadError);
-      throw new Error(`${message}; failed to clean up the incomplete Bunny video: ${cleanupError.message}`);
-    }
-    throw uploadError;
-  }
-  return { videoId: credentials.videoId };
+  return { deletedPaths: unreferencedPaths.length };
 }
 
 function notify(message, type = "success") {
@@ -719,7 +678,26 @@ function notify(message, type = "success") {
 }
 
 function money(value) {
-  return new Intl.NumberFormat("en-NG", { style: "currency", currency: "NGN", maximumFractionDigits: 0 }).format(Number(value) || 0);
+  return formatMoney(value, "NGN");
+}
+
+function formatMoney(value, currency) {
+  const amount = Number(value) || 0;
+  return new Intl.NumberFormat(currency === "USD" ? "en-US" : "en-NG", {
+    style: "currency",
+    currency,
+    maximumFractionDigits: Number.isInteger(amount) ? 0 : 2
+  }).format(amount);
+}
+
+function paymentTotalsLabel(payments) {
+  const totals = new Map();
+  for (const payment of payments) {
+    const currency = payment.currency === "USD" ? "USD" : "NGN";
+    totals.set(currency, (totals.get(currency) || 0) + (Number(payment.amount) || 0));
+  }
+  if (!totals.size) return formatMoney(0, "USD");
+  return [...totals].map(([currency, total]) => formatMoney(total, currency)).join(" · ");
 }
 
 function compact(value) {
@@ -782,15 +760,18 @@ function chartValues() {
       const month = monthDates[index];
       return state.payments.filter((payment) => {
         const paymentDate = new Date(`${payment.date}T00:00:00`);
-        return payment.status === "Successful" && paymentDate.getFullYear() === month.getFullYear() && paymentDate.getMonth() === month.getMonth();
+        return payment.status === "Successful" && payment.currency === "USD" &&
+          paymentDate.getFullYear() === month.getFullYear() && paymentDate.getMonth() === month.getMonth();
       }).reduce((sum, payment) => sum + payment.amount, 0);
     }
     const date = new Date(today);
     date.setDate(date.getDate() + (chartRange === "day" ? 0 : index - 6));
     if (chartRange === "day") {
-      return state.payments.filter((payment) => payment.status === "Successful" && payment.date === day(0)).reduce((sum, payment) => sum + payment.amount, 0);
+      return state.payments.filter((payment) => payment.status === "Successful" &&
+        payment.currency === "USD" && payment.date === day(0)).reduce((sum, payment) => sum + payment.amount, 0);
     }
-    return state.payments.filter((payment) => payment.status === "Successful" && payment.date === date.toISOString().slice(0, 10)).reduce((sum, payment) => sum + payment.amount, 0);
+    return state.payments.filter((payment) => payment.status === "Successful" &&
+      payment.currency === "USD" && payment.date === date.toISOString().slice(0, 10)).reduce((sum, payment) => sum + payment.amount, 0);
   });
   return { labels, values };
 }
@@ -812,7 +793,7 @@ function chartMarkup() {
   }).join("");
   const labelMarkup = labels.map((label, index) => `<text class="chart-label" text-anchor="middle" x="${points[index].x}" y="${height - 3}">${escapeHTML(label)}</text>`).join("");
   const circles = points.map((point) => `<circle class="chart-point" cx="${point.x}" cy="${point.y}" r="3.2"></circle>`).join("");
-  return `<svg class="revenue-chart" viewBox="0 0 ${width} ${height}" role="img" aria-label="Enrollment value trend for the selected period"><defs><linearGradient id="chart-fill" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stop-color="#00a88f" stop-opacity=".2"></stop><stop offset="100%" stop-color="#00a88f" stop-opacity="0"></stop></linearGradient></defs>${grid}<path class="chart-area" d="${area}"></path><path class="chart-path" d="${line}"></path>${circles}${labelMarkup}</svg>`;
+  return `<svg class="revenue-chart" viewBox="0 0 ${width} ${height}" role="img" aria-label="USD payment trend for the selected period"><defs><linearGradient id="chart-fill" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stop-color="#00a88f" stop-opacity=".2"></stop><stop offset="100%" stop-color="#00a88f" stop-opacity="0"></stop></linearGradient></defs>${grid}<path class="chart-area" d="${area}"></path><path class="chart-path" d="${line}"></path>${circles}${labelMarkup}</svg>`;
 }
 
 function renderDashboard() {
@@ -821,7 +802,7 @@ function renderDashboard() {
   const averageProgress = registeredLearners.length
     ? Math.round(registeredLearners.reduce((sum, item) => sum + item.progress, 0) / registeredLearners.length)
     : 0;
-  const revenue = state.payments.filter((item) => item.status === "Successful").reduce((sum, item) => sum + item.amount, 0);
+  const successfulPaymentsList = state.payments.filter((item) => item.status === "Successful");
   const referralPartners = referralAdminSummary?.partners || [];
   const commission = referralPartners.reduce((sum, item) => sum + (Number(item.commission) || 0), 0);
   const referralPartnerCount = referralAdminSummary ? referralPartners.length : "—";
@@ -832,12 +813,12 @@ function renderDashboard() {
     ["Referral partners", referralPartnerCount, "◎", referralAdminSummary ? "Live registered partner accounts" : referralAdminError || "Loading live referral data", "violet"],
     ["Available courses", state.courses.filter((item) => item.status === "Published").length, "▤", `${state.courses.length} total in course library`, "amber"],
     ["Approved enrollments", successfulPayments, "⌑", "Recorded enrollment activity", ""],
-    ["Enrolled course value", money(revenue), "↗", "Recorded successful course and bundle payments", "coral"],
+    ["Enrolled course value", paymentTotalsLabel(successfulPaymentsList), "↗", "Successful payments grouped by currency", "coral"],
     ["Referral commissions", referralAdminSummary ? money(commission) : "—", "✳", referralAdminSummary ? "From verified course payments" : "Live commission data", "violet"],
     ["Payout processing", "Manual", "◷", "Review bank-transfer requests in Referrals", "amber"]
   ];
   const stats = statData.map(([label, value, icon, foot, color]) => `<article class="stat-card"><div class="stat-top"><span class="stat-label">${label}</span><span class="stat-icon ${color}">${icon}</span></div><strong class="stat-value">${value}</strong><div class="stat-foot"><span>${foot}</span></div></article>`).join("");
-  const transactions = [...state.payments].sort((a, b) => String(b.date || "").localeCompare(String(a.date || ""))).slice(0, 5).map((payment, index) => `<div class="activity-item">${avatar(studentName(payment.studentId), ["", "avatar-rose", "avatar-blue", "avatar-violet", "avatar-amber"][index])}<div class="activity-copy"><strong>${escapeHTML(studentName(payment.studentId))} · ${escapeHTML(courseName(payment.courseId))}</strong><small>${escapeHTML(payment.id)} · ${relativeDate(payment.date)}</small></div><span class="activity-amount">${payment.status === "Successful" ? money(payment.amount) : statusBadge(payment.status)}</span></div>`).join("");
+  const transactions = [...state.payments].sort((a, b) => String(b.date || "").localeCompare(String(a.date || ""))).slice(0, 5).map((payment, index) => `<div class="activity-item">${avatar(studentName(payment.studentId), ["", "avatar-rose", "avatar-blue", "avatar-violet", "avatar-amber"][index])}<div class="activity-copy"><strong>${escapeHTML(studentName(payment.studentId))} · ${escapeHTML(courseName(payment.courseId))}</strong><small>${escapeHTML(payment.id)} · ${relativeDate(payment.date)}</small></div><span class="activity-amount">${payment.status === "Successful" ? formatMoney(payment.amount, payment.currency === "USD" ? "USD" : "NGN") : statusBadge(payment.status)}</span></div>`).join("");
   const registrations = [...state.students].sort((a, b) => b.joined.localeCompare(a.joined)).slice(0, 5).map((student, index) => `<div class="activity-item">${avatar(student.name, ["avatar-blue", "avatar-rose", "avatar-violet", "avatar-amber", ""][index])}<div class="activity-copy"><strong>${escapeHTML(student.name)}</strong><small>${escapeHTML(student.email)}</small></div><span class="muted">${relativeDate(student.joined)}</span></div>`).join("");
   const learnerProgress = registeredLearners.flatMap((student) => student.courses.map((courseId) => ({
     student,
@@ -851,9 +832,9 @@ function renderDashboard() {
   return `${heading("Dashboard overview", `Welcome back, ${escapeHTML(adminDisplayName)}. Here's what's happening across your learning platform today.`, `<button class="button button-soft" data-action="refresh-dashboard"><span class="button-icon">↻</span> Refresh data</button><button class="button button-soft" data-action="export-report"><span class="button-icon">↓</span> Export report</button>`)}
     <section class="stats-grid" aria-label="Platform totals">${stats}</section>
     <div class="dashboard-grid">
-      <section class="panel"><div class="panel-header"><div><h2>Enrollment value</h2><p>${rangeLabel} approved enrollment records · not payment revenue</p></div><div class="chart-controls" role="group" aria-label="Chart time range">${["day", "week", "month"].map((range) => `<button class="chart-range${chartRange === range ? " active" : ""}" data-range="${range}">${{ day: "Daily", week: "Weekly", month: "Monthly" }[range]}</button>`).join("")}</div></div><div class="panel-body"><div class="chart-legend"><span><i class="legend-dot"></i>Recorded enrollment value</span><span class="muted">NGN</span></div><div class="chart-wrap">${chartMarkup()}</div></div></section>
+      <section class="panel"><div class="panel-header"><div><h2>USD payment value</h2><p>${rangeLabel} verified Paystack payments</p></div><div class="chart-controls" role="group" aria-label="Chart time range">${["day", "week", "month"].map((range) => `<button class="chart-range${chartRange === range ? " active" : ""}" data-range="${range}">${{ day: "Daily", week: "Weekly", month: "Monthly" }[range]}</button>`).join("")}</div></div><div class="panel-body"><div class="chart-legend"><span><i class="legend-dot"></i>Verified Paystack payments</span><span class="muted">USD</span></div><div class="chart-wrap">${chartMarkup()}</div></div></section>
       <section class="panel"><div class="panel-header"><div><h2>Performance snapshot</h2><p>${rangeLabel} platform health</p></div></div><div class="panel-body"><div class="insights-list">
-        <div class="insight-row"><span>Approved enrollments</span><strong>${successfulPayments}</strong></div><div class="insight-row"><span>Pending enrollment requests</span><strong>${state.enrollmentRequests.filter((item) => item.status === "Pending").length}</strong></div><div class="insight-row"><span>Rejected enrollment requests</span><strong>${state.enrollmentRequests.filter((item) => item.status === "Rejected").length}</strong></div><div class="insight-row"><span>Average learner progress</span><strong>${averageProgress}%</strong></div></div><div class="insight-note"><b>↗</b><span>Enrollment approval records course access. Payment must be verified independently until a gateway is integrated.</span></div></div></section>
+        <div class="insight-row"><span>Historical successful payments</span><strong>${successfulPayments}</strong></div><div class="insight-row"><span>Legacy requests on file</span><strong>${state.enrollmentRequests.filter((item) => item.status === "Pending").length}</strong></div><div class="insight-row"><span>Legacy rejected requests</span><strong>${state.enrollmentRequests.filter((item) => item.status === "Rejected").length}</strong></div><div class="insight-row"><span>Average learner progress</span><strong>${averageProgress}%</strong></div></div><div class="insight-note"><b>↗</b><span>Published courses are free and provide immediate access. Older enrollment requests are retained for history only.</span></div></div></section>
     </div>
     <div class="two-panels">
       <section class="panel"><div class="panel-header"><div><h2>Recent enrollments</h2><p>Latest approved course access records</p></div><button class="view-all" data-view="finance">View all →</button></div><div class="panel-body"><div class="activity-list">${transactions || `<div class="empty-state">No enrollments recorded yet.</div>`}</div></div></section>
@@ -863,15 +844,63 @@ function renderDashboard() {
 }
 
 function renderCourses() {
-  const categories = state.categories;
+  if (!dropboxContentLoaded && !dropboxContentPromise) void ensureDropboxContent();
   const search = activeFilters.search.toLowerCase();
-  const filtered = state.courses.filter((course) => (`${course.title} ${course.category} ${course.instructor}`).toLowerCase().includes(search)
-    && (activeFilters.status === "All" || course.status === activeFilters.status));
-  const cards = filtered.map((course) => `<article class="course-admin-card"><div class="course-banner">${course.banner || course.thumbnail ? `<img src="${escapeHTML(course.banner || course.thumbnail)}" alt="" loading="lazy">` : ""}${statusBadge(course.status)}</div><div class="course-card-body"><div class="course-card-meta"><span>${escapeHTML(course.category)}</span><strong>${money(course.price)}</strong></div><h3>${escapeHTML(course.title)}</h3><p>${escapeHTML(course.description)}</p><div class="course-card-stats"><span>Enrolled <strong>${course.enrolled}</strong></span><span>Avg. progress <strong>${course.completion}%</strong></span></div><div class="course-card-meta"><span>Instructor</span><strong>${escapeHTML(course.instructor)}</strong></div><div class="course-featured-status${course.featured ? " is-featured" : ""}">${course.featured ? "Shown on landing page" : "Explore courses only"}</div><div class="course-card-actions"><button class="text-button" data-action="course-details" data-id="${course.id}">Details</button><button class="text-button" data-action="edit-course" data-id="${course.id}">Edit</button><button class="text-button" data-action="toggle-course" data-id="${course.id}">${course.status === "Published" ? "Unpublish" : "Publish"}</button><button class="text-button danger" data-action="archive-course" data-id="${course.id}">${course.status === "Archived" ? "Delete" : "Archive"}</button></div></div></article>`).join("");
-  const toolbar = `<div class="toolbar-left"><div class="search-field"><input type="search" data-filter="search" placeholder="Search courses…" value="${escapeHTML(activeFilters.search)}" aria-label="Search courses"></div><select class="field-control" data-filter="status" aria-label="Filter course status"><option>All</option>${["Published", "Draft", "Archived"].map((item) => `<option${activeFilters.status === item ? " selected" : ""}>${item}</option>`).join("")}</select></div><div class="toolbar-right"><span class="muted">${filtered.length} courses shown · ${categories.length} categories</span></div>`;
-  return `${heading("Course management", "Create and organize your courses, learning materials, instructors and publishing status.", `<button class="button button-soft" data-action="add-category"><span class="button-icon">＋</span> Add category</button><button class="button button-primary" data-action="add-course"><span class="button-icon">＋</span> Create course</button>`)}
+  const filtered = state.courses.filter((course) =>
+    course.dropboxManaged === true &&
+    (`${course.title} ${course.category} ${course.instructor}`)
+      .toLowerCase().includes(search) &&
+    (activeFilters.status === "All" || course.status === activeFilters.status)
+  );
+  const cards = filtered.map((course) => `<article class="course-admin-card"><div class="course-banner">${course.banner || course.thumbnail ? `<img src="${escapeHTML(course.banner || course.thumbnail)}" alt="" loading="lazy">` : ""}${statusBadge(course.status)}</div><div class="course-card-body"><div class="course-card-meta"><span>Dropbox</span><strong>Free</strong></div><h3>${escapeHTML(course.title)}</h3><p>${escapeHTML(course.description)}</p><div class="course-card-stats"><span>Enrolled <strong>${course.enrolled}</strong></span><span>Avg. progress <strong>${course.completion}%</strong></span></div><div class="course-card-meta"><span>Instructor</span><strong>${escapeHTML(course.instructor)}</strong></div><div class="course-card-actions"><button class="text-button" data-action="course-details" data-id="${course.id}">Details</button></div></div></article>`).join("");
+  const toolbar = `<div class="toolbar-left"><div class="search-field"><input type="search" data-filter="search" placeholder="Search Dropbox courses…" value="${escapeHTML(activeFilters.search)}" aria-label="Search Dropbox courses"></div><select class="field-control" data-filter="status" aria-label="Filter course status"><option>All</option>${["Published", "Draft", "Archived"].map((item) => `<option${activeFilters.status === item ? " selected" : ""}>${item}</option>`).join("")}</select></div><div class="toolbar-right"><span class="muted">${filtered.length} Dropbox courses shown</span></div>`;
+  const dropboxPanel = renderDropboxManagement();
+  return `${heading("Dropbox courses", "Courses in this catalog are managed from your Dropbox folders.", `<button class="button button-soft" data-action="connect-dropbox"${dropboxConnectInProgress ? " disabled" : ""}>${dropboxConnectInProgress ? "Connecting…" : "Connect Dropbox"}</button><button class="button button-primary" data-action="sync-dropbox"${dropboxSyncInProgress ? " disabled" : ""}>${dropboxSyncInProgress ? "Synchronizing…" : "Sync Dropbox"}</button>`)}
+    ${dropboxPanel}
     <div class="panel data-panel"><div class="table-toolbar">${toolbar}</div></div>
-    <div class="course-list">${cards || `<div class="panel empty-state"><strong>No matching courses</strong>Try a different search or create a course.</div>`}</div>`;
+    <div class="course-list">${cards || `<div class="panel empty-state"><strong>No Dropbox courses synced</strong>Add course folders under your Dropbox content root, then select Sync Dropbox.</div>`}</div>`;
+}
+
+async function ensureDropboxContent(force = false) {
+  if (dropboxContentPromise) return dropboxContentPromise;
+  if (dropboxContentLoaded && !force) return;
+  dropboxContentLoading = true;
+  dropboxStatusError = "";
+  dropboxContentPromise = (async () => {
+    try {
+      const [status, content] = await Promise.all([
+        supabaseClient.loadDropboxSyncStatus(),
+        supabaseClient.loadDropboxAdminContent()
+      ]);
+      dropboxSyncStatus = status;
+      dropboxLessons = content.lessons;
+      dropboxContentLoaded = true;
+    } catch (error) {
+      dropboxStatusError = error.message || "Dropbox information could not be loaded.";
+      dropboxContentLoaded = true;
+    } finally {
+      dropboxContentLoading = false;
+      dropboxContentPromise = null;
+      if (activeView === "courses") render();
+    }
+  })();
+  return dropboxContentPromise;
+}
+
+function renderDropboxManagement() {
+  const statusText = dropboxContentLoading
+    ? "Loading Dropbox status…"
+    : dropboxStatusError
+      ? `Dropbox information unavailable: ${escapeHTML(dropboxStatusError)}`
+      : dropboxSyncStatus?.connected
+        ? `Connected${dropboxSyncStatus.lastSuccessfulSyncAt ? ` · Last sync ${dateLabel(dropboxSyncStatus.lastSuccessfulSyncAt.slice(0, 10))}` : " · Not synchronized yet"}`
+        : "Not connected";
+  const rows = dropboxLessons.map((lesson) => {
+    const course = state.courses.find((item) => item.id === lesson.course_id);
+    const unavailable = !lesson.is_available;
+    return `<tr><td><strong>${escapeHTML(lesson.lesson_title)}</strong><small class="muted"><br>${escapeHTML(lesson.dropbox_file_name)}</small></td><td>${escapeHTML(course?.title || lesson.course_id)}</td><td>${unavailable ? "Missing from Dropbox" : lesson.is_published ? "Published" : "Draft"}</td><td>${unavailable ? "Unavailable" : `<div class="table-actions"><button class="text-button" data-action="preview-dropbox-lesson" data-id="${escapeHTML(lesson.id)}">Preview</button><button class="text-button" data-action="edit-dropbox-title" data-id="${escapeHTML(lesson.id)}">Edit title</button></div>`}</td></tr>`;
+  }).join("");
+  return `<section class="panel data-panel" style="margin-bottom:14px"><div class="panel-header"><div><h2>Dropbox videos</h2><p>${statusText}. ${dropboxSyncStatus?.totalLessonsDetected || 0} files detected; ${dropboxLessons.filter((lesson) => lesson.is_available && lesson.is_published).length} available lessons published.</p></div><button class="button button-soft button-small" data-action="refresh-dropbox">Refresh</button></div>${dropboxSyncStatus?.errors?.length || dropboxSyncStatus?.unmatchedFolders?.length || dropboxSyncStatus?.missingCourseFolders?.length ? `<div class="inline-note"><span>ⓘ</span><div>${[...(dropboxSyncStatus.errors || []), ...(dropboxSyncStatus.unmatchedFolders || []).map((name) => `Unmatched folder: ${name}`), ...(dropboxSyncStatus.missingCourseFolders || []).map((name) => `Missing folder: ${name}`)].slice(0, 6).map(escapeHTML).join("<br>")}</div></div>` : ""}<div class="table-wrap"><table class="data-table"><thead><tr><th>Lesson</th><th>Course</th><th>Status</th><th>Actions</th></tr></thead><tbody>${rows || `<tr><td class="table-empty" colspan="4">${dropboxContentLoading ? "Loading lessons…" : "No Dropbox lessons found. Connect Dropbox and synchronize the course folders."}</td></tr>`}</tbody></table></div></section>`;
 }
 
 function renderStudents() {
@@ -889,21 +918,21 @@ function renderFinance() {
   const successful = state.payments.filter((payment) => payment.status === "Successful");
   const pendingRequests = state.enrollmentRequests.filter((request) => request.status === "Pending").length;
   const totals = [
-    ["Enrolled value", money(successful.reduce((sum, payment) => sum + payment.amount, 0)), `${successful.length} enrollment records`],
-    ["Paystack processing", "Active", "Transactions are verified server-side"],
-    ["Pending enrollment requests", pendingRequests, "Awaiting manual payment verification"]
+    ["Historical paid value", paymentTotalsLabel(successful), `${successful.length} successful payments · grouped by currency`],
+    ["Online course checkout", "Active · USD", "Single course $5,000 · all courses $25,000"],
+    ["Legacy enrollment requests", pendingRequests, "Records retained for history"]
   ];
   const search = activeFilters.search.toLowerCase();
   const filtered = state.payments.filter((payment) => (`${payment.id} ${studentName(payment.studentId)} ${courseName(payment.courseId)} ${payment.method}`).toLowerCase().includes(search)
     && (activeFilters.status === "All" || payment.status === activeFilters.status));
-  const rows = filtered.map((payment) => `<tr><td><strong>${escapeHTML(payment.id)}</strong></td><td>${escapeHTML(studentName(payment.studentId))}<small class="muted"><br>${escapeHTML(studentById(payment.studentId)?.email || "")}</small></td><td>${escapeHTML(courseName(payment.courseId))}</td><td><strong>${money(payment.amount)}</strong></td><td>${escapeHTML(payment.method)}</td><td>${dateLabel(payment.date)}</td><td>${statusBadge(payment.status)}</td><td><div class="table-actions">${payment.status === "Successful" ? `<button class="text-button danger" data-action="refund-payment" data-id="${payment.id}">${payment.plan === "bundle" ? "Revoke bundle" : "Revoke access"}</button>` : "—"}</div></td></tr>`).join("");
-  const requestRows = state.enrollmentRequests.map((request) => `<tr><td><strong>${escapeHTML(request.student)}</strong><small class="muted"><br>${escapeHTML(request.email)}</small></td><td>${escapeHTML(request.course)}</td><td>${dateLabel(request.requested_at?.slice(0, 10))}</td><td>${statusBadge(request.status)}</td><td><div class="table-actions">${request.status === "Pending" ? `<button class="text-button" data-action="approve-enrollment-request" data-id="${escapeHTML(request.id)}">Verify &amp; approve</button><button class="text-button danger" data-action="reject-enrollment-request" data-id="${escapeHTML(request.id)}">Reject</button>` : "—"}</div></td></tr>`).join("");
+  const rows = filtered.map((payment) => `<tr><td><strong>${escapeHTML(payment.id)}</strong></td><td>${escapeHTML(studentName(payment.studentId))}<small class="muted"><br>${escapeHTML(studentById(payment.studentId)?.email || "")}</small></td><td>${escapeHTML(courseName(payment.courseId))}</td><td><strong>${formatMoney(payment.amount, payment.currency === "USD" ? "USD" : "NGN")}</strong></td><td>${escapeHTML(payment.method)}</td><td>${dateLabel(payment.date)}</td><td>${statusBadge(payment.status)}</td><td>${payment.method === "Paystack" ? "Verified payment" : "Historical record"}</td></tr>`).join("");
+  const requestRows = state.enrollmentRequests.map((request) => `<tr><td><strong>${escapeHTML(request.student)}</strong><small class="muted"><br>${escapeHTML(request.email)}</small></td><td>${escapeHTML(request.course)}</td><td>${dateLabel(request.requested_at?.slice(0, 10))}</td><td>${statusBadge(request.status)}</td><td>Legacy record</td></tr>`).join("");
   const toolbar = `<div class="toolbar-left"><div class="search-field"><input type="search" data-filter="search" placeholder="Search transactions…" value="${escapeHTML(activeFilters.search)}" aria-label="Search transactions"></div><select class="field-control" data-filter="status" aria-label="Filter payment status"><option>All</option>${["Successful", "Pending", "Failed", "Refunded"].map((item) => `<option${activeFilters.status === item ? " selected" : ""}>${item}</option>`).join("")}</select></div><div class="toolbar-right"><button class="button button-soft button-small" data-action="export-payments">↓ Financial CSV</button></div>`;
-  return `${heading("Payments & finance", "Review verified Paystack payments and legacy enrollment requests.", `<span class="button button-soft">₦5,000 per course · ₦25,000 all courses</span>`)}
-    <div class="inline-note"><span>ⓘ</span><div><strong>Paystack payments are verified server-side.</strong> Access is unlocked only after Paystack confirms the exact plan price. Revoking access does not issue a Paystack refund.</div></div>
+  return `${heading("Payments & finance", "Review verified payments and historical records in their original currencies.")}
+    <div class="inline-note"><span>ⓘ</span><div><strong>Course checkout is in USD.</strong> Historical NGN payment records and referral balances remain in NGN.</div></div>
     <div class="summary-cards">${totals.map(([label, value, foot]) => `<div class="summary-card"><span>${label}</span><strong>${value}</strong><small>${foot}</small></div>`).join("")}</div>
     ${tableShell(toolbar, ["Enrollment record", "Student", "Course", "Recorded value", "Record type", "Date", "Status", "Action"], rows, "No enrollment records match these filters.")}
-    <section class="panel data-panel"><div class="panel-header"><div><h2>Enrollment requests</h2><p>${pendingRequests} awaiting review</p></div></div><div class="inline-note"><span>ⓘ</span><div>Verify any payment independently before approving. Rejected requests can be resubmitted by the learner.</div></div><div class="table-wrap"><table class="data-table"><thead><tr><th>Learner</th><th>Course</th><th>Requested</th><th>Status</th><th>Actions</th></tr></thead><tbody>${requestRows || `<tr><td class="table-empty" colspan="5">No enrollment requests.</td></tr>`}</tbody></table></div></section>`;
+    <section class="panel data-panel"><div class="panel-header"><div><h2>Legacy enrollment requests</h2><p>${pendingRequests} records on file</p></div></div><div class="inline-note"><span>ⓘ</span><div>These requests were submitted before published courses became free. This history is read-only and no longer grants access.</div></div><div class="table-wrap"><table class="data-table"><thead><tr><th>Learner</th><th>Course</th><th>Requested</th><th>Status</th><th>Record</th></tr></thead><tbody>${requestRows || `<tr><td class="table-empty" colspan="5">No enrollment requests.</td></tr>`}</tbody></table></div></section>`;
 }
 
 function renderReferrals() {
@@ -915,12 +944,12 @@ function renderReferrals() {
   const totalRegistrations = partners.reduce((sum, referral) => sum + (Number(referral.referrals) || 0), 0);
   const totalConversions = partners.reduce((sum, referral) => sum + (Number(referral.conversions) || 0), 0);
   const totalCommission = partners.reduce((sum, referral) => sum + (Number(referral.commission) || 0), 0);
-  return `${heading("Referral management", "Live registrations and commissions from independently verified course payments.", `<button class="button button-primary" data-action="set-referral-rate">Set commission rate</button>`)}
-    <div class="summary-cards"><div class="summary-card"><span>Referral partners</span><strong>${partners.length}</strong><small>Registered learner accounts</small></div><div class="summary-card"><span>Attributed registrations</span><strong>${totalRegistrations}</strong><small>Linked to referral codes</small></div><div class="summary-card"><span>Verified purchases</span><strong>${totalConversions}</strong><small>Course and bundle payments confirmed by Paystack</small></div><div class="summary-card"><span>Commissions recorded</span><strong>${money(totalCommission)}</strong><small>Accrued from verified purchases</small></div></div>
+  return `${heading("Referral management", "Review referral commissions and payout requests. New USD purchases are converted to NGN before commission is calculated.", `<button class="button button-primary" data-action="set-referral-rate">Set commission rate</button>`)}
+    <div class="summary-cards"><div class="summary-card"><span>Referral partners</span><strong>${partners.length}</strong><small>Registered learner accounts</small></div><div class="summary-card"><span>Attributed registrations</span><strong>${totalRegistrations}</strong><small>Linked to referral codes</small></div><div class="summary-card"><span>Historical purchases</span><strong>${totalConversions}</strong><small>Course and bundle payments confirmed before checkout was paused</small></div><div class="summary-card"><span>Existing commissions</span><strong>${money(totalCommission)}</strong><small>Existing balances retained for payout</small></div></div>
     ${referralAdminError ? `<div class="inline-note"><span>ⓘ</span><div>${escapeHTML(referralAdminError)}</div></div>` : ""}
     <section class="panel data-panel"><div class="panel-header"><div><h2>Referral partners</h2><p>Updated as registrations and verified payments arrive</p></div><span class="muted">Commission rate: ${Number(referralAdminSummary?.rate) || 0}%</span></div><div class="table-wrap"><table class="data-table"><thead><tr><th>Partner</th><th>Referral code</th><th>Registrations</th><th>Verified purchases</th><th>Commission earned</th><th>Status</th></tr></thead><tbody>${rows || `<tr><td class="table-empty" colspan="6">No referral registrations yet.</td></tr>`}</tbody></table></div></section>
     <section class="panel data-panel"><div class="panel-header"><div><h2>Withdrawal requests</h2><p>Manually transfer funds to the saved bank account before marking a request paid.</p></div><button class="button button-soft button-small" data-action="refresh-referrals">Refresh requests</button></div><div class="table-wrap"><table class="data-table"><thead><tr><th>Learner</th><th>Amount</th><th>Bank account</th><th>Requested</th><th>Status</th><th>Actions</th></tr></thead><tbody>${(referralAdminSummary?.withdrawals || []).map((item) => `<tr><td><strong>${escapeHTML(item.learner?.full_name || "Learner")}</strong><small class="muted"><br>${escapeHTML(item.learner?.email || item.user_id)}</small></td><td><strong>${money(item.amount)}</strong></td><td>${escapeHTML(item.account_holder_name)}<small class="muted"><br>${escapeHTML(item.bank_name)} · ${escapeHTML(item.account_number)}</small></td><td>${dateLabel(item.created_at?.slice(0, 10))}</td><td>${statusBadge(item.status)}</td><td><div class="table-actions">${item.status === "pending" ? `<button class="text-button" data-action="pay-referral-withdrawal" data-id="${escapeHTML(item.id)}">Mark paid</button><button class="text-button danger" data-action="reject-referral-withdrawal" data-id="${escapeHTML(item.id)}">Reject</button>` : "—"}</div></td></tr>`).join("") || `<tr><td class="table-empty" colspan="6">No withdrawal requests.</td></tr>`}</tbody></table></div></section>
-    <section class="panel"><div class="panel-body"><h2>Manual payout process</h2><p>Referral commissions are credited after Paystack confirms a course or all-course payment. Bank transfers are performed outside the app; mark a request paid only after the transfer is complete. Rejecting a request releases its reserved balance.</p></div></section>`;
+    <section class="panel"><div class="panel-body"><h2>Manual payout process</h2><p>New commissions are calculated at the configured rate after verified USD purchases are converted to NGN. Existing balances remain available. Bank transfers are performed outside the app; mark a request paid only after the transfer is complete. Rejecting a request releases its reserved balance.</p></div></section>`;
 }
 
 function renderMentorship() {
@@ -1030,9 +1059,9 @@ function renderAdminSecurity() {
         <div class="security-action-row"><button class="button button-soft button-small" data-action="edit-legal">Edit privacy policy &amp; terms</button></div>
         <p class="security-help">Published notices are available from the public website footer. Review policy accuracy before publication.</p>
       </section>
-      <section class="settings-card"><h2>Connected services &amp; recent activity</h2><p>Course checkout uses Paystack. Email delivery is not configured.</p>
+      <section class="settings-card"><h2>Connected services &amp; recent activity</h2><p>Course checkout is active in USD. Email delivery is not configured.</p>
         <div class="setting-row"><div><strong>Course enrollment</strong><small>Enrollment requests and approvals are synced</small></div>${statusBadge("Connected")}</div>
-        <div class="setting-row"><div><strong>Paystack course checkout</strong><small>Requires PAYSTACK_SECRET_KEY in Supabase Edge Function Secrets</small></div>${statusBadge("Setup required")}</div>
+        <div class="setting-row"><div><strong>Online course payments</strong><small>Paystack checkout in USD</small></div>${statusBadge("Active")}</div>
         <div class="setting-row"><div><strong>Email notifications</strong><small>Email delivery provider is not configured</small></div>${statusBadge("Not connected")}</div>
         <div class="activity-list">${audit || `<div class="empty-state">No activity recorded yet.</div>`}</div>
       </section>
@@ -1119,6 +1148,7 @@ async function refreshAdminPrivacyPreferences() {
 }
 
 async function refreshAdminSecurity() {
+    adminSecurityFactorsLoaded = false;
     const [sessionResult, factorsResult] = await Promise.all([
       supabaseClient.client.auth.getSession(),
       supabaseClient.client.auth.mfa.listFactors()
@@ -1127,6 +1157,7 @@ async function refreshAdminSecurity() {
     if (factorsResult.error) throw factorsResult.error;
     adminSecuritySession = sessionResult.data.session;
     adminSecurityFactors = factorsResult.data?.all || factorsResult.data?.totp || [];
+    adminSecurityFactorsLoaded = true;
     adminSecurityError = "";
 }
 
@@ -1142,6 +1173,7 @@ function ensureAdminSecurityLoaded() {
         adminSecurityLoading = false;
         adminSecurityPromise = null;
         if (activeView === "security") render();
+        else if (adminSecurityFactorsLoaded) updateAdminMfaReminder();
       }
     })();
     return adminSecurityPromise;
@@ -1187,6 +1219,24 @@ function ensureReferralAdminSummary() {
     return referralAdminPromise;
 }
 
+function renderAdminMfaReminder() {
+  const verifiedFactor = adminSecurityFactors.find((factor) =>
+    factor.factor_type === "totp" && factor.status === "verified"
+  );
+  if (!adminSecurityFactorsLoaded || verifiedFactor) return "";
+  return `<aside class="admin-mfa-reminder" aria-label="Account security reminder"><div><strong>Protect your administrator account with 2FA</strong><p>Set up an authenticator app to add an extra layer of security.</p></div><button class="button button-primary button-small" type="button" data-action="admin-enable-mfa">Set up 2FA</button></aside>`;
+}
+
+function updateAdminMfaReminder() {
+  const existing = mainContent.querySelector(".admin-mfa-reminder");
+  const reminder = renderAdminMfaReminder();
+  if (!reminder) {
+    existing?.remove();
+    return;
+  }
+  if (!existing) mainContent.insertAdjacentHTML("afterbegin", reminder);
+}
+
 function render() {
   if (activeView === "security" && !adminSecurityPromise && (adminSecurityLoading || adminPrivacyPreferencesLoading)) void ensureAdminSecurityLoaded();
   document.querySelector("#current-page").textContent = pageNames[activeView];
@@ -1197,7 +1247,7 @@ function render() {
     else button.removeAttribute("aria-current");
   });
   activeFilters.search = activeFilters.search || "";
-  mainContent.innerHTML = ({
+  const page = ({
     dashboard: renderDashboard,
     courses: renderCourses,
     students: renderStudents,
@@ -1206,6 +1256,7 @@ function render() {
     mentorship: renderMentorship,
     security: renderAdminSecurity
   })[activeView]();
+  mainContent.innerHTML = `${renderAdminMfaReminder()}${page}`;
 }
 
 function navigate(view) {
@@ -1294,14 +1345,6 @@ function courseForm(course = {}) {
   return [
     field("Course title", "title", course.title || "", { required: true }),
     field("Category", "category", course.category || state.categories[0] || "", { required: true, placeholder: "Create or select a category" }),
-    field("Full course access (NGN)", "price", COURSE_ACCESS_PRICE_NGN, {
-      type: "number",
-      min: COURSE_ACCESS_PRICE_NGN,
-      max: COURSE_ACCESS_PRICE_NGN,
-      required: true,
-      readOnly: true,
-      help: "Fixed price: ₦5,000 per course. Module 1 remains free."
-    }),
     field("Instructor", "instructor", COURSE_INSTRUCTOR, { required: true, readOnly: true }),
     field("Status", "status", course.status || "Draft", { type: "select", choices: ["Draft", "Published"] }),
     field("Show this course on the landing page", "featured", Boolean(course.featured), { type: "checkbox", full: true, help: "Featured courses appear on the public homepage. All published courses remain in Explore courses." }),
@@ -1311,8 +1354,8 @@ function courseForm(course = {}) {
     field("Course description", "description", course.description || "", { type: "textarea", full: true, required: true, rows: 3 }),
     field("Introduction", "introduction", course.introduction || "", { type: "textarea", full: true, rows: 3 }),
     field("Learning objectives", "objectives", course.objectives || "", { type: "textarea", full: true, rows: 4, placeholder: "One objective per line" }),
-    `<section class="course-module-editor form-field full" data-course-module-editor data-next-index="${Math.max(1, modules.length)}">
-      <div class="course-module-editor-heading"><div><strong>Course modules</strong><small>Add as many modules as this course needs. Videos upload resumably to Bunny Stream; PDFs use private Supabase Storage.</small></div><button type="button" class="button button-soft button-small" data-course-module-action="add">Add module</button></div>
+    `    <section class="course-module-editor form-field full" data-course-module-editor data-next-index="${Math.max(1, modules.length)}">
+      <div class="course-module-editor-heading"><div><strong>Course modules</strong><small>Add as many modules as this course needs. MP4, MOV, WebM and PDF files are stored privately in Supabase Storage (up to 512 MB per file).</small></div><button type="button" class="button button-soft button-small" data-course-module-action="add">Add module</button></div>
       <div class="course-module-editor-list" data-course-module-list>${rows}</div>
     </section>`,
     field("Assignments", "assignments", course.assignments || "", { type: "textarea", full: true, rows: 2, placeholder: "One assignment per line" }),
@@ -1342,7 +1385,7 @@ function courseDetails(course) {
     const file = material ? `<small>${material.mimeType === "application/pdf" ? "PDF" : "Video"} · ${escapeHTML(material.fileName)}</small>` : "<small>No file attached</small>";
     return `<div class="course-detail-module"><strong>Module ${index + 1}: ${escapeHTML(item)}</strong>${file}</div>`;
   }).join("");
-  openModal("Course overview", `<div class="detail-grid"><div class="detail-cell"><span>Category</span><strong>${escapeHTML(course.category)}</strong></div><div class="detail-cell"><span>Price</span><strong>${money(course.price)}</strong></div><div class="detail-cell"><span>Instructor</span><strong>${escapeHTML(course.instructor)}</strong></div><div class="detail-cell"><span>Publishing status</span><strong>${escapeHTML(course.status)}</strong></div><div class="detail-cell"><span>Enrolled students</span><strong>${course.enrolled}</strong></div><div class="detail-cell"><span>Average progress</span><strong>${course.completion}%</strong></div></div><div class="detail-block"><h3>Introduction</h3><p>${escapeHTML(course.introduction || course.description)}</p></div><div class="detail-block"><h3>Description</h3><p>${escapeHTML(course.description)}</p></div><div class="detail-block"><h3>Learning objectives</h3>${objectives || `<p>No learning objectives added.</p>`}</div><div class="detail-block"><h3>Modules & lessons</h3>${lessons || `<p>No modules added.</p>`}</div><div class="detail-block"><h3>Assignments</h3><p>${escapeHTML(course.assignments || "No assignments added.")}</p></div><div class="detail-block"><h3>Quizzes</h3><p>${escapeHTML(course.quizzes || "No quizzes added.")}</p></div><div class="detail-block"><h3>Completion requirements</h3><p>${escapeHTML(course.requirements || "No completion requirements set.")}</p></div><div class="detail-block"><h3>Materials and links</h3><p>${escapeHTML(course.materials || "No resource links added.")}</p></div>`);
+  openModal("Course overview", `<div class="detail-grid"><div class="detail-cell"><span>Category</span><strong>${escapeHTML(course.category)}</strong></div><div class="detail-cell"><span>Access</span><strong>Free</strong></div><div class="detail-cell"><span>Instructor</span><strong>${escapeHTML(course.instructor)}</strong></div><div class="detail-cell"><span>Publishing status</span><strong>${escapeHTML(course.status)}</strong></div><div class="detail-cell"><span>Enrolled students</span><strong>${course.enrolled}</strong></div><div class="detail-cell"><span>Average progress</span><strong>${course.completion}%</strong></div></div><div class="detail-block"><h3>Introduction</h3><p>${escapeHTML(course.introduction || course.description)}</p></div><div class="detail-block"><h3>Description</h3><p>${escapeHTML(course.description)}</p></div><div class="detail-block"><h3>Learning objectives</h3>${objectives || `<p>No learning objectives added.</p>`}</div><div class="detail-block"><h3>Modules & lessons</h3>${lessons || `<p>No modules added.</p>`}</div><div class="detail-block"><h3>Assignments</h3><p>${escapeHTML(course.assignments || "No assignments added.")}</p></div><div class="detail-block"><h3>Quizzes</h3><p>${escapeHTML(course.quizzes || "No quizzes added.")}</p></div><div class="detail-block"><h3>Completion requirements</h3><p>${escapeHTML(course.requirements || "No completion requirements set.")}</p></div><div class="detail-block"><h3>Materials and links</h3><p>${escapeHTML(course.materials || "No resource links added.")}</p></div>`);
 }
 
 function addAudit(action) {
@@ -1373,13 +1416,99 @@ async function handleAction(action, id) {
   const course = state.courses.find((item) => item.id === id);
   const student = state.students.find((item) => item.id === id);
   const payment = state.payments.find((item) => item.id === id);
-  const enrollmentRequest = state.enrollmentRequests.find((item) => item.id === id);
   const session = state.sessions.find((item) => item.id === id);
   const job = state.jobs.find((item) => item.id === id);
   const faq = state.faqs.find((item) => item.id === id);
   const privacyRequest = privacyRequests.find((item) => item.id === id);
 
   switch (action) {
+    case "connect-dropbox":
+      if (dropboxConnectInProgress) break;
+      dropboxConnectInProgress = true;
+      if (activeView === "courses") render();
+      try {
+        const authorizationUrl = await supabaseClient.startDropboxAuthorization();
+        window.location.assign(authorizationUrl);
+      } catch (error) {
+        notify(`Could not connect Dropbox: ${error.message}`, "error");
+      } finally {
+        dropboxConnectInProgress = false;
+        if (activeView === "courses") render();
+      }
+      break;
+    case "sync-dropbox":
+      if (dropboxSyncInProgress) break;
+      dropboxSyncInProgress = true;
+      if (activeView === "courses") render();
+      let syncCompleted = false;
+      try {
+        const report = await supabaseClient.syncDropboxContent();
+        if (report?.status !== "success") throw new Error("Dropbox returned an incomplete synchronization result.");
+        syncCompleted = true;
+        const [remoteAdmin, learnerWorkspaces] = await Promise.all([
+          supabaseClient.loadWorkspace("admin"),
+          supabaseClient.loadLearnerWorkspaces()
+        ]);
+        if (!remoteAdmin) throw new Error("The updated course catalog could not be loaded.");
+        state = await readData(remoteAdmin, learnerWorkspaces);
+        persistedState = JSON.parse(JSON.stringify(state));
+        render();
+        await ensureDropboxContent(true);
+        const warningCount = Array.isArray(report.errors) ? report.errors.length : 0;
+        const courseCount = Number(report.createdCourses) || 0;
+        notify(`Dropbox sync completed: ${courseCount} new courses, ${Number(report.createdLessons) || 0} new and ${Number(report.updatedLessons) || 0} updated lessons.${warningCount ? ` Review ${warningCount} warning(s) below.` : ""}`);
+      } catch (error) {
+        await ensureDropboxContent(true);
+        notify(syncCompleted
+          ? `Dropbox synced, but the catalog could not be refreshed: ${error.message}`
+          : `Dropbox synchronization failed: ${error.message}`, "error");
+      } finally {
+        dropboxSyncInProgress = false;
+        if (activeView === "courses") render();
+      }
+      break;
+    case "refresh-dropbox":
+      await ensureDropboxContent(true);
+      break;
+    case "edit-dropbox-title": {
+      const lesson = dropboxLessons.find((item) => item.id === id);
+      if (!lesson) break;
+      const title = window.prompt("Lesson title", lesson.lesson_title)?.trim();
+      if (!title || title === lesson.lesson_title) break;
+      if (title.length > 200) {
+        notify("Lesson titles must be 200 characters or fewer.", "error");
+        break;
+      }
+      try {
+        const { error } = await supabaseClient.client.from("dropbox_course_lessons")
+          .update({ lesson_title: title, updated_at: new Date().toISOString() })
+          .eq("id", id);
+        if (error) throw error;
+        await ensureDropboxContent(true);
+        notify("Lesson title updated.");
+      } catch (error) {
+        notify(`Could not update lesson title: ${error.message}`, "error");
+      }
+      break;
+    }
+    case "preview-dropbox-lesson": {
+      const lesson = dropboxLessons.find((item) => item.id === id);
+      if (!lesson || !lesson.is_available) {
+        notify("This Dropbox file is unavailable.", "error");
+        break;
+      }
+      try {
+        const result = await supabaseClient.getDropboxContentLink(lesson.course_id, lesson.id);
+        if (result.contentType === "video") {
+          openModal(lesson.lesson_title, `<video controls playsinline preload="metadata" style="width:100%;max-height:70vh;background:#000" src="${escapeHTML(result.url)}"></video>`);
+        } else {
+          openModal(lesson.lesson_title, `<p>${escapeHTML(result.fileName)}</p><a class="button button-primary" href="${escapeHTML(result.url)}" target="_blank" rel="noopener noreferrer">Open Dropbox file ↗</a>`);
+        }
+      } catch (error) {
+        notify(`Could not preview lesson: ${error.message}`, "error");
+      }
+      break;
+    }
     case "admin-change-password":
       formModal("Change administrator password", "admin-password", "", field("New password", "password", "", { type: "password", required: true, min: 8 }) + field("Confirm new password", "confirmation", "", { type: "password", required: true, min: 8 }), "Update password");
       break;
@@ -1492,7 +1621,9 @@ async function handleAction(action, id) {
       break;
     }
     case "refresh-dashboard": refreshDashboard(); break;
-    case "add-course": formModal("Create a course", "course", "", courseForm(), "Create course"); break;
+    case "add-course":
+      notify("Courses are created from Dropbox folders. Add a folder and select Sync Dropbox.", "error");
+      break;
     case "add-category": formModal("Add course category", "category", "", field("Category name", "name", "", { required: true, full: true }), "Add category"); break;
     case "edit-course": if (course) formModal("Edit course", "course", id, courseForm(course)); break;
     case "course-details": if (course) courseDetails(course); break;
@@ -1550,84 +1681,14 @@ async function handleAction(action, id) {
         }
       }
       break;
-    case "approve-enrollment-request":
-      if (enrollmentRequest?.status === "Pending" && confirmAction(`Confirm that you independently verified payment for ${enrollmentRequest.student}'s ${enrollmentRequest.course} request? This grants course access but does not process a payment.`)) {
-        const paymentRecord = {
-          id: `MANUAL-${enrollmentRequest.course_id}-${Date.now()}`,
-          userId: enrollmentRequest.user_id || "local-learner",
-          studentId: enrollmentRequest.user_id || "local-learner",
-          courseId: enrollmentRequest.course_id,
-          amount: COURSE_ACCESS_PRICE_NGN,
-          fee: 0,
-          status: "Successful",
-          date: day(0),
-          method: "Manual verification"
-        };
-        const saved = commit(() => {
-          enrollmentRequest.status = "Approved";
-          enrollmentRequest.reviewed_at = new Date().toISOString();
-          const existingPayment = state.payments.find((item) => item.userId === paymentRecord.userId && item.courseId === paymentRecord.courseId);
-          if (existingPayment) Object.assign(existingPayment, paymentRecord);
-          else state.payments.unshift(paymentRecord);
-          const learner = state.students.find((item) => item.id === paymentRecord.studentId);
-          if (learner && !learner.courses.includes(enrollmentRequest.course_id)) learner.courses.push(enrollmentRequest.course_id);
-          addAudit(`Enrollment approved after manual payment verification: ${enrollmentRequest.student} · ${enrollmentRequest.course}`);
-        }, "Enrollment approved and course access granted. No payment was processed.");
-        if (saved) {
-          try {
-            await updateLearnerEnrollment(paymentRecord.userId, paymentRecord.courseId, "Approved", paymentRecord);
-            const { error: accessError } = await supabaseClient.client.from("course_access").upsert({
-              user_id: paymentRecord.userId,
-              course_id: paymentRecord.courseId,
-              source: "manual",
-              payment_reference: paymentRecord.id,
-              amount_kobo: COURSE_ACCESS_PRICE_NGN * 100,
-              status: "active",
-              granted_at: new Date().toISOString(),
-              updated_at: new Date().toISOString()
-            }, { onConflict: "user_id,course_id" });
-            if (accessError) throw accessError;
-          } catch (error) {
-            notify(`Enrollment was approved, but learner access could not be synced: ${error.message}`, "error");
-            break;
-          }
-          if (paymentRecord.userId !== "local-learner") {
-            try {
-              const { error } = await supabaseClient.client.rpc("record_referral_conversion", {
-                p_referred_user_id: paymentRecord.userId,
-                p_course_id: paymentRecord.courseId,
-                p_payment_id: paymentRecord.id,
-                p_amount: paymentRecord.amount
-              });
-              if (error) throw error;
-            } catch (error) {
-              notify(`Payment was verified, but the referral commission could not be recorded: ${error.message}`, "error");
-            }
-          }
-        }
-      }
-      break;
-    case "reject-enrollment-request":
-      if (enrollmentRequest?.status === "Pending" && confirmAction(`Reject ${enrollmentRequest.student}'s request for ${enrollmentRequest.course}?`)) {
-        const saved = commit(() => {
-          enrollmentRequest.status = "Rejected";
-          enrollmentRequest.reviewed_at = new Date().toISOString();
-          addAudit(`Enrollment request rejected: ${enrollmentRequest.student} · ${enrollmentRequest.course}`);
-        }, "Enrollment request rejected. The learner can submit a new request.");
-        if (saved) {
-          try { await updateLearnerEnrollment(enrollmentRequest.user_id || enrollmentRequest.studentId, enrollmentRequest.course_id, "Rejected"); }
-          catch (error) { notify(`Request rejected, but learner data could not be synced: ${error.message}`, "error"); }
-        }
-      }
-      break;
     case "export-payments":
-      exportCsv("skill-up-demo-financial-report.csv", ["Transaction ID", "Student", "Course", "Amount NGN", "Gateway fee NGN", "Method", "Date", "Status"], state.payments.map((item) => [item.id, studentName(item.studentId), courseName(item.courseId), item.amount, item.fee, item.method, item.date, item.status]));
+      exportCsv("skill-up-demo-financial-report.csv", ["Transaction ID", "Student", "Course", "Amount", "Currency", "Gateway fee", "Method", "Date", "Status"], state.payments.map((item) => [item.id, studentName(item.studentId), courseName(item.courseId), item.amount, item.currency || "NGN", item.fee, item.method, item.date, item.status]));
       break;
     case "export-students":
       exportCsv("skill-up-demo-students.csv", ["Student ID", "Name", "Email", "Joined", "Status", "Courses", "Progress"], state.students.map((item) => [item.id, item.name, item.email, item.joined, item.status, item.courses.map(courseName).join("; "), `${item.progress}%`]));
       break;
     case "export-report":
-      exportCsv("skill-up-demo-dashboard.csv", ["Metric", "Value"], [["Registered students", state.students.length], ["Active students", state.students.filter((item) => item.status === "Active").length], ["Published courses", state.courses.filter((item) => item.status === "Published").length], ["Successful payments", state.payments.filter((item) => item.status === "Successful").length], ["Demo gross revenue NGN", state.payments.filter((item) => item.status === "Successful").reduce((sum, item) => sum + item.amount, 0)], ["Referral registrations", referralAdminSummary?.partners.reduce((sum, item) => sum + (Number(item.referrals) || 0), 0) || 0], ["Referral conversions", referralAdminSummary?.partners.reduce((sum, item) => sum + (Number(item.conversions) || 0), 0) || 0], ["Referral commissions NGN", referralAdminSummary?.partners.reduce((sum, item) => sum + (Number(item.commission) || 0), 0) || 0]]);
+      exportCsv("skill-up-demo-dashboard.csv", ["Metric", "Value"], [["Registered students", state.students.length], ["Active students", state.students.filter((item) => item.status === "Active").length], ["Published courses", state.courses.filter((item) => item.status === "Published").length], ["Successful payments", state.payments.filter((item) => item.status === "Successful").length], ["Successful payment totals by currency", paymentTotalsLabel(state.payments.filter((item) => item.status === "Successful"))], ["Referral registrations", referralAdminSummary?.partners.reduce((sum, item) => sum + (Number(item.referrals) || 0), 0) || 0], ["Referral conversions", referralAdminSummary?.partners.reduce((sum, item) => sum + (Number(item.conversions) || 0), 0) || 0], ["Referral commissions NGN", referralAdminSummary?.partners.reduce((sum, item) => sum + (Number(item.commission) || 0), 0) || 0]]);
       break;
     case "set-referral-rate":
       formModal("Set referral commission rate", "referral-rate", "", field("Commission rate (%)", "rate", referralAdminSummary?.rate ?? 20, { type: "number", min: 0, max: 100, required: true }), "Save rate");
@@ -1892,6 +1953,10 @@ async function handleFormSubmit(form) {
 
   if (kind === "course") {
     const current = existing(state.courses);
+    if (!current) {
+      notify("Courses are created from Dropbox folders and cannot be added manually.", "error");
+      return;
+    }
     const thumbnailFile = form.querySelector('[name="thumbnailFile"]').files[0];
     if (thumbnailFile && (!thumbnailFile.type.startsWith("image/") || thumbnailFile.size > 1024 * 1024)) {
       notify("Choose an image file under 1 MB to fit local browser storage.", "error");
@@ -1928,8 +1993,8 @@ async function handleFormSubmit(form) {
         return;
       }
       const courseData = {
-        title: values.title.trim(), category: values.category, price: COURSE_ACCESS_PRICE_NGN,
-        instructor: COURSE_INSTRUCTOR, status: values.status, featured: values.featured === "true", thumbnail: uploadedImage || values.thumbnail.trim(),
+        title: values.title.trim(), category: values.category, price: 0,
+        instructor: COURSE_INSTRUCTOR, status: "Published", featured: values.featured === "true", thumbnail: uploadedImage || values.thumbnail.trim(),
         banner: values.banner.trim(), description: values.description.trim(), introduction: values.introduction.trim(),
         objectives: values.objectives.trim(), modules: moduleEntries.map((module) => module.title).join("\n"),
         materials: values.materials.trim(), assignments: values.assignments.trim(), quizzes: values.quizzes.trim(),
@@ -1951,43 +2016,26 @@ async function handleFormSubmit(form) {
       submitButton.disabled = true;
       submitButton.textContent = "Uploading…";
       const uploadedPaths = [];
-      const uploadedVideoIds = [];
       try {
         const moduleMaterials = [];
         const uploadModuleMaterial = async (module) => {
           if (module.file) {
             const uploadStatus = module.row.querySelector("[data-module-upload-status]");
-            if (module.file.type === "application/pdf") {
-              const safeFileName = module.file.name.split(/[\\/]/).pop()
-                .replace(/[^a-zA-Z0-9._-]/g, "-")
-                .slice(-120) || "lesson-material";
-              const path = `${courseId}/${uniqueUploadId()}-${safeFileName}`;
-              uploadedPaths.push(path);
-              uploadStatus.textContent = "Uploading PDF to Supabase…";
-              const storedPath = await supabaseClient.uploadCourseMaterial(path, module.file);
-              uploadStatus.textContent = "PDF uploaded.";
-              return {
-                provider: "supabase",
-                path: storedPath,
-                fileName: module.file.name,
-                mimeType: module.file.type,
-                size: module.file.size
-              };
-            } else {
-              uploadStatus.textContent = "Preparing Bunny Stream upload…";
-              const uploadedVideo = await uploadBunnyVideo(module.file, (percentage) => {
-                if (uploadStatus.isConnected) uploadStatus.textContent = `Uploading to Bunny Stream… ${percentage}%`;
-              });
-              uploadedVideoIds.push(uploadedVideo.videoId);
-              uploadStatus.textContent = "Video uploaded to Bunny Stream.";
-              return {
-                provider: "bunny",
-                videoId: uploadedVideo.videoId,
-                fileName: module.file.name,
-                mimeType: module.file.type,
-                size: module.file.size
-              };
-            }
+            const safeFileName = module.file.name.split(/[\\/]/).pop()
+              .replace(/[^a-zA-Z0-9._-]/g, "-")
+              .slice(-120) || "lesson-material";
+            const path = `${courseId}/${uniqueUploadId()}-${safeFileName}`;
+            uploadedPaths.push(path);
+            uploadStatus.textContent = `Uploading ${module.file.type === "application/pdf" ? "PDF" : "video"} to Supabase…`;
+            const storedPath = await supabaseClient.uploadCourseMaterial(path, module.file);
+            uploadStatus.textContent = "File uploaded to Supabase.";
+            return {
+              provider: "supabase",
+              path: storedPath,
+              fileName: module.file.name,
+              mimeType: module.file.type,
+              size: module.file.size
+            };
           }
           return module.removeExisting ? null : module.oldMaterial;
         };
@@ -2003,18 +2051,14 @@ async function handleFormSubmit(form) {
         const oldPaths = oldMaterials
           .map((material) => material?.path)
           .filter((path) => path && !moduleMaterials.some((material) => material?.path === path));
-        const oldVideoIds = oldMaterials
-          .map((material) => material?.videoId)
-          .filter((videoId) => videoId && !moduleMaterials.some((material) => material?.videoId === videoId));
-        if (current) Object.assign(current, courseData);
-        else state.courses.unshift({ ...courseData, id: courseId, enrolled: 0, completion: 0, createdAt: day(0) });
+        Object.assign(current, courseData);
         if (!state.categories.includes(courseData.category)) state.categories.push(courseData.category);
         addAudit(`${current ? "Course updated" : "Course created"}: ${courseData.title}`);
         render();
         const saved = await persist(current ? "Course changes saved." : "Course created.");
         if (!saved) {
           try {
-            await removeUnreferencedCourseMedia(uploadedPaths, uploadedVideoIds);
+            await removeUnreferencedCourseMedia(uploadedPaths);
           } catch (cleanupError) {
             notify(`Course sync failed and the new uploads could not be safely cleaned up: ${cleanupError.message}`, "error");
           }
@@ -2028,10 +2072,10 @@ async function handleFormSubmit(form) {
           }
         }
         closeModal();
-        if (oldPaths.length || oldVideoIds.length) {
+        if (oldPaths.length) {
           try {
-            const deleted = await removeUnreferencedCourseMedia(oldPaths, oldVideoIds);
-            const deletedCount = deleted.deletedPaths + deleted.deletedVideoIds;
+            const deleted = await removeUnreferencedCourseMedia(oldPaths);
+            const deletedCount = deleted.deletedPaths;
             if (deletedCount) notify(`${deletedCount} replaced lesson file${deletedCount === 1 ? "" : "s"} deleted.`);
           } catch (cleanupError) {
             notify(`The course was saved, but a replaced lesson file could not be deleted: ${cleanupError.message}`, "error");
@@ -2039,7 +2083,7 @@ async function handleFormSubmit(form) {
         }
       } catch (error) {
         try {
-          await removeUnreferencedCourseMedia(uploadedPaths, uploadedVideoIds);
+          await removeUnreferencedCourseMedia(uploadedPaths);
         } catch (cleanupError) {
           notify(`Upload failed and an incomplete upload could not be removed: ${cleanupError.message}`, "error");
         }

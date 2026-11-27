@@ -72,7 +72,9 @@ If registration reports **“Database error saving new user”**, apply all pend
 
 ## 5. Course modules, free previews, and lesson materials
 
-Administrators can add or remove any number of course modules. Each module can have one MP4, MOV, WebM or PDF. Videos (up to 512 MB) upload directly to Bunny Stream using resumable TUS uploads; PDF files (up to 25 MB) use the private `course-videos` Supabase Storage bucket. Signed-in learners can preview the first module of a published course for free. A one-time ₦5,000 Paystack payment unlocks one course, or ₦25,000 unlocks all current and future published courses. Paid access is recorded server-side and checked before Bunny playback URLs or PDF links are issued.
+Legacy course modules can have one MP4, MOV, WebM or PDF, stored in the private `course-videos` Supabase Storage bucket. Video files can be up to 512 MB and PDFs up to 25 MB. Dropbox-managed courses use the Dropbox lesson access rules in section 6; existing payment and access records are retained.
+
+Previously hosted video files are not copied automatically. Re-upload original video files through Course management to store them in Supabase Storage.
 
 Apply the lesson-media migration to the linked Supabase project:
 
@@ -80,46 +82,53 @@ Apply the lesson-media migration to the linked Supabase project:
 powershell -ExecutionPolicy Bypass -File .\setup-supabase.ps1
 ```
 
-The migration recreates or updates the private bucket, limits accepted file types and sizes, restores the administrator upload/delete policy, and permits enrolled learners to read their course files. The pending course-media retirement migration only removes its obsolete Storage policy; it no longer deletes course lesson references before this migration restores media access.
+The migration recreates or updates the private bucket, limits accepted file types and sizes, restores the administrator upload/delete policy, and permits signed-in learners to read materials attached to any published course while preserving existing access grants for unpublished courses. The pending course-media retirement migration only removes its obsolete Storage policy; it no longer deletes course lesson references before this migration restores media access.
 
-The setup script applies pending migrations to the configured remote project. It may prompt for your Supabase access token or database password; enter credentials only in the terminal, never in the website or chat. If the CLI reports migration-history mismatches, stop and inspect the remote migration list before repairing migration history. Apply [`supabase/migrations/20261118164000_course_access_paystack.sql`](./supabase/migrations/20261118164000_course_access_paystack.sql) before enabling the free preview or payment flow; it preserves existing successful admin-verified payments while making new course access verifiable. Then apply [`supabase/migrations/20261119120000_course_bundles_referral_payouts.sql`](./supabase/migrations/20261119120000_course_bundles_referral_payouts.sql) before enabling bundle checkout or referral payouts.
+The setup script applies pending migrations to the configured remote project. It may prompt for your Supabase access token or database password; enter credentials only in the terminal, never in the website or chat. If the CLI reports migration-history mismatches, stop and inspect the remote migration list before repairing migration history. Apply only migrations that are present in this checkout and have been reviewed. The course-access and payment tables are used for verified Paystack purchases.
 
-### Configure Bunny Stream video uploads and playback
+## 6. Dropbox course videos
 
-In the Supabase Dashboard for the same project, add these values under **Project Settings → Edge Functions → Secrets**:
+The admin dashboard connects Dropbox using OAuth authorization-code flow with offline access. Refresh tokens are stored in the service-role-only `dropbox_connections` table and are never returned to the browser. The Dropbox app needs the `files.metadata.read` and `files.content.read` scopes. Configure `DROPBOX_APP_KEY`, `DROPBOX_APP_SECRET`, and `DROPBOX_CONTENT_ROOT` in **Supabase Dashboard → Project Settings → Edge Functions → Secrets**. The default content root is `/Skill up`. The OAuth redirect URI registered in Dropbox is:
 
-- `BUNNY_STREAM_LIBRARY_ID`: the numeric ID of the Bunny Stream video library.
-- `BUNNY_STREAM_API_KEY`: that library's Stream API key (used only by the Edge Function).
-- `BUNNY_STREAM_TOKEN_AUTH_KEY`: the separate token-authentication key from the library's **Security** settings.
-
-Enable **Embed view token authentication** in the Bunny library's Security settings. The upload API key and token-auth key are different credentials. Do not put either key in the website, `.env`, or `supabase-config.js`. A Bunny API key was shared in the conversation while configuring the project; rotate it in Bunny before adding the replacement as a Supabase secret.
-
-After linking the project and signing in to Supabase CLI, deploy the function from the repository root:
-
-```powershell
-npx supabase functions deploy bunny-course-media
+```text
+https://dhwntrdxhtueqqteuemg.supabase.co/functions/v1/dropbox-oauth-callback
 ```
 
-The function only issues upload credentials to administrators, allows free previews of the first published module, checks trusted full-course access before signing later-module playback URLs, and removes replaced videos. The browser uploads video bytes directly to Bunny with TUS; Bunny API credentials never reach the browser.
+Every top-level folder under the configured content root is discovered during synchronization and becomes a published course. New courses are created with stable IDs; a folder matching an existing course title reuses that course. Only Dropbox-managed courses are shown in the admin and learner catalogs; older manually created courses are retained in storage but hidden. Keep only course folders under the content root, since every folder there is treated as a course. Supported videos and learning files are published automatically during sync. Videos may be stored directly in each course folder or in module subfolders. Supported video formats include MP4, MOV, WebM, M4V, and OGV; the sync also recognizes supported PDF, office document, and ZIP files.
 
-### Configure Paystack course payments
+Apply the pending migrations using the setup instructions above, then deploy the Dropbox functions:
 
-In the Supabase Dashboard for the same project, add `PAYSTACK_SECRET_KEY` under **Project Settings → Edge Functions → Secrets**. Use a Paystack test secret key while testing, then replace it with a live secret key when ready to collect real payments. Do not put this key in `.env`, browser configuration, or frontend code.
+```powershell
+npx supabase functions deploy dropbox-oauth-start
+npx supabase functions deploy dropbox-oauth-callback
+npx supabase functions deploy dropbox-sync-content
+npx supabase functions deploy dropbox-list-lessons
+npx supabase functions deploy dropbox-get-content-link
+npx supabase functions deploy dropbox-sync-status
+```
 
-After applying the course-access migration, deploy the payment verifier:
+In **Admin → Dropbox courses**, choose **Connect Dropbox**, approve access, return to the dashboard, then choose **Sync Dropbox**. The sync publishes all supported Dropbox course folders and lessons automatically. It is idempotent, paginates Dropbox results, retains lesson/progress records for missing files, and reports partial errors.
+
+Learners can open a published course from **Explore courses** and watch its first available, published, synced video for free. Access to other videos and materials requires an active individual course purchase or all-course bundle. Playback URLs are short-lived and generated only after server-side lesson authorization. The `dropbox_lesson_progress` table saves playback position and completion under per-user RLS; progress is resumed when a learner reopens an accessible lesson.
+
+Dropbox temporary links are used for playback. Seeking/range-request behavior, large-file streaming, and actual account playback have not been verified in this environment. A successful link response does not guarantee reliable seeking or CDN-level delivery. Test with real Dropbox files after configuration; if range playback is unreliable, use a video streaming/CDN provider for delivery rather than exposing Dropbox credentials.
+
+The migration `20261126100000_remove_dropbox_integration.sql` is intentionally a no-op so existing Dropbox lessons and progress are not dropped. The following forward migration restores/extends the schema and adds secure progress tracking. If the removal migration was already applied to a remote database before this change, restore its Dropbox data from a database backup before syncing; the schema migration cannot reconstruct deleted lesson rows.
+
+## 7. Course payments
+
+Paystack checkout is verified by the `course-payments` Edge Function. Configure `PAYSTACK_SECRET_KEY` in **Supabase Dashboard → Project Settings → Edge Functions → Secrets**; never put it in `.env`, browser configuration, or frontend code. New payments are charged in USD at $5,000 per course or $25,000 for all-course access; the Paystack account must be enabled to accept USD. Historical NGN payment records remain unchanged. The referral commission rate is 20%, and referral balances and withdrawals remain in NGN. USD purchases by referred learners are converted using the public daily USD/NGN rate from open.er-api.com; the verified rate is stored with the payment so retries use the same conversion. Paystack must verify the transaction before access or referral commission is granted.
+
+Deploy the payment verifier after changing it:
 
 ```powershell
 npx supabase functions deploy course-payments
-npx supabase functions deploy bunny-course-media
 ```
-
-The learner is redirected to Paystack checkout. After Paystack returns, the Edge Function verifies the transaction directly with Paystack, requires the exact ₦5,000 course or ₦25,000 all-course NGN amount and the signed-in learner/plan metadata, then grants the matching access. Bundle access includes courses published in the future. A browser-side “success” value alone never unlocks paid materials. Verified course and bundle payments each credit a referred learner's referrer at the configured 20% rate; the admin can change this rate.
 
 Learners can save bank details in Referral programme and request any amount up to their available balance. Each request reserves the funds until an admin marks it paid or rejects it. Payments are manual bank transfers performed outside the app; do not mark a request paid until the transfer has completed. No minimum withdrawal applies.
 
 Troubleshooting:
 
-- **PDF preview says “Object not found”:** apply the lesson-media and course-access migrations so the private bucket and access policy exist, then re-upload the PDF if it was uploaded to a different project or before the bucket was configured. Module 1 files are free for published courses; later modules require an active course-access grant.
-- **Bunny player shows 403:** confirm `BUNNY_STREAM_TOKEN_AUTH_KEY` is the distinct token-authentication key from the library's **Security** page, not the Stream API key. Verify embed view token authentication is enabled and add the deployed website domain to the library's allowed embedding domains. A correctly signed token cannot override Bunny embedding restrictions.
+- **PDF preview says “Object not found”:** apply the lesson-media and course-material migrations so the private bucket and access policy exist, then re-upload the PDF if it was uploaded to a different project or before the bucket was configured. Dropbox materials other than the first free video require course or bundle access.
 - **Authenticator code is rejected:** use the current 6-digit code for this account's Skill Up Hub entry; enable automatic date/time on the phone and try a fresh code.
-- **Video uploads feel slow:** uploads now run up to three module files at once. A single video's transfer time still depends on file size and network upload bandwidth; Bunny encoding begins after transfer and is not awaited by course save.
+- **Course material upload or preview fails:** confirm the `course-videos` bucket migration is applied and the file is within the configured type and size limits. Large file uploads depend on the administrator's network connection.

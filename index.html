@@ -10,7 +10,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="styles.css?v=5">
+    <link rel="stylesheet" href="styles.css?v=7">
   </head>
   <body>
     <header class="site-header">
@@ -357,10 +357,13 @@
         <div><p class="eyebrow">WELCOME TO SKILL UP HUB</p><h2 id="welcome-video-title">Watch our welcome video</h2></div>
         <form method="dialog"><button class="welcome-video-close" aria-label="Close welcome video">×</button></form>
       </div>
-      <video class="welcome-video" controls autoplay muted playsinline preload="metadata">
+      <video class="welcome-video" autoplay playsinline preload="metadata" tabindex="0" aria-label="Welcome to Skill Up Hub video">
         <source src="assets/welcome-video.mp4" type="video/mp4">
         Your browser does not support video playback.
       </video>
+      <div class="welcome-video-audio-prompt" id="welcome-video-audio-prompt" hidden>
+        <p id="welcome-video-audio-status" role="status">The video is playing muted. Click or tap the video to turn sound on.</p>
+      </div>
       <div class="welcome-video-footer"><p>Get a quick introduction to your learning journey.</p><form method="dialog"><button class="button button-dark" value="continue">Continue to website</button></form></div>
     </dialog>
     <dialog class="legal-dialog" id="legal-dialog" aria-labelledby="legal-dialog-title">
@@ -374,6 +377,6 @@
     <script src="course-utils.js?v=4"></script>
     <script src="public-courses.js?v=3"></script>
     <script src="public-content.js?v=2"></script>
-    <script src="script.js"></script>
+    <script src="script.js?v=3"></script>
   </body>
 </html>

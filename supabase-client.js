@@ -55,104 +55,6 @@
     if (error) throw error;
   }
 
-  async function invokeBunnyCourseMedia(action, payload = {}) {
-    const { data, error } = await client.functions.invoke("bunny-course-media", {
-      body: { action, ...payload }
-    });
-    if (error) {
-      let message = error.message;
-      if (error.context?.message && !/failed to send a request/i.test(error.context.message)) {
-        message = `${message}: ${error.context.message}`;
-      }
-      if (error.context?.clone) {
-        try {
-          const response = await error.context.clone().json();
-          if (response?.error) message = response.error;
-        } catch {
-          try {
-            const responseText = await error.context.clone().text();
-            if (responseText) message = `${message}: ${responseText.slice(0, 300)}`;
-          } catch {
-            // Keep the original Functions error when its response cannot be read.
-          }
-        }
-      }
-      if (/failed to send a request to the edge function/i.test(message)) {
-        message = "Could not reach the Bunny upload function. Check your connection, then verify that bunny-course-media is deployed to this Supabase project.";
-      }
-      throw new Error(message);
-    }
-    if (!data || typeof data !== "object") {
-      throw new Error("Bunny Stream returned an invalid response.");
-    }
-    if (data.error) throw new Error(String(data.error));
-    return data;
-  }
-
-  async function createBunnyUpload(fileName, mimeType, size) {
-    return invokeBunnyCourseMedia("create-upload", { fileName, mimeType, size });
-  }
-
-  async function createBunnyPlaybackUrl(courseId, videoId) {
-    const data = await invokeBunnyCourseMedia("sign-playback", { courseId, videoId });
-    if (typeof data.url !== "string" || !data.url) {
-      throw new Error("Bunny Stream did not return a playback URL.");
-    }
-    return data.url;
-  }
-
-  async function removeBunnyVideos(videoIds) {
-    const uniqueIds = [...new Set(videoIds.filter(Boolean))];
-    for (let index = 0; index < uniqueIds.length; index += 100) {
-      await invokeBunnyCourseMedia("delete-videos", {
-        videoIds: uniqueIds.slice(index, index + 100)
-      });
-    }
-  }
-
-  async function invokeCoursePayments(action, payload = {}) {
-    const { data, error } = await client.functions.invoke("course-payments", {
-      body: { action, ...payload }
-    });
-    if (error) {
-      let message = error.message || "The payment request failed.";
-      if (error.context?.clone) {
-        try {
-          const response = await error.context.clone().json();
-          if (response?.error) message = response.error;
-        } catch {
-          if (error.context?.message) message = `${message}: ${error.context.message}`;
-        }
-      }
-      throw new Error(message);
-    }
-    if (!data || typeof data !== "object") {
-      throw new Error("The payment service returned an invalid response.");
-    }
-    if (data.error) throw new Error(String(data.error));
-    return data;
-  }
-
-  async function initializeCoursePayment(courseId, callbackUrl) {
-    const data = await invokeCoursePayments("initialize", { plan: "course", courseId, callbackUrl });
-    if (typeof data.authorizationUrl !== "string" || !data.authorizationUrl) {
-      throw new Error("Paystack did not return a checkout URL.");
-    }
-    return data;
-  }
-
-  async function initializeBundlePayment(callbackUrl) {
-    const data = await invokeCoursePayments("initialize", { plan: "bundle", callbackUrl });
-    if (typeof data.authorizationUrl !== "string" || !data.authorizationUrl) {
-      throw new Error("Paystack did not return a checkout URL.");
-    }
-    return data;
-  }
-
-  async function verifyCoursePayment(reference) {
-    return invokeCoursePayments("verify", { reference });
-  }
-
   async function loadCourseAccess() {
     const { data, error } = await client.from("course_access")
       .select("course_id,source,payment_reference,amount_kobo,status,granted_at")
@@ -438,6 +340,152 @@
     });
   }
 
+  async function invokeDropboxFunction(name, payload = {}) {
+    const { data, error } = await client.functions.invoke(name, { body: payload });
+    if (error) {
+      let message = error.message || "Dropbox function request failed.";
+      if (error.context?.clone) {
+        try {
+          const response = await error.context.clone().json();
+          if (typeof response?.error === "string") message = response.error;
+        } catch {
+          // Keep the function client error when the response is not JSON.
+        }
+      }
+      throw new Error(message);
+    }
+    if (!data || typeof data !== "object") throw new Error("Dropbox returned an invalid response.");
+    if (data.error) throw new Error(String(data.error));
+    return data;
+  }
+
+  async function invokeCoursePayments(payload) {
+    const { data, error } = await client.functions.invoke("course-payments", { body: payload });
+    if (error) {
+      let message = error.message || "The payment request failed.";
+      let paymentConfirmed = false;
+      if (error.context?.clone) {
+        try {
+          const response = await error.context.clone().json();
+          if (typeof response?.error === "string") message = response.error;
+          paymentConfirmed = response?.paymentConfirmed === true;
+        } catch {
+          // Keep the function client error when the response is not JSON.
+        }
+      }
+      const requestError = new Error(message);
+      requestError.paymentConfirmed = paymentConfirmed;
+      throw requestError;
+    }
+    if (!data || typeof data !== "object") throw new Error("The payment service returned an invalid response.");
+    if (data.error) throw new Error(String(data.error));
+    return data;
+  }
+
+  async function initializeCoursePayment(courseId, callbackUrl) {
+    const data = await invokeCoursePayments({ action: "initialize", plan: "course", courseId, callbackUrl });
+    let authorizationUrl;
+    try {
+      authorizationUrl = new URL(data.authorizationUrl);
+    } catch {
+      throw new Error("Paystack returned an invalid checkout URL.");
+    }
+    if (authorizationUrl.protocol !== "https:" ||
+        !(authorizationUrl.hostname === "paystack.com" || authorizationUrl.hostname.endsWith(".paystack.com")) ||
+        typeof data.reference !== "string") {
+      throw new Error("Paystack returned an invalid checkout URL.");
+    }
+    return { authorizationUrl: authorizationUrl.href, reference: data.reference };
+  }
+
+  async function initializeBundlePayment(callbackUrl) {
+    const data = await invokeCoursePayments({ action: "initialize", plan: "bundle", callbackUrl });
+    let authorizationUrl;
+    try {
+      authorizationUrl = new URL(data.authorizationUrl);
+    } catch {
+      throw new Error("Paystack returned an invalid checkout URL.");
+    }
+    if (authorizationUrl.protocol !== "https:" ||
+        !(authorizationUrl.hostname === "paystack.com" || authorizationUrl.hostname.endsWith(".paystack.com")) ||
+        typeof data.reference !== "string") {
+      throw new Error("Paystack returned an invalid checkout URL.");
+    }
+    return { authorizationUrl: authorizationUrl.href, reference: data.reference };
+  }
+
+  async function verifyCoursePayment(reference) {
+    return invokeCoursePayments({ action: "verify", reference });
+  }
+
+  async function syncDropboxContent() {
+    return invokeDropboxFunction("dropbox-sync-content");
+  }
+
+  async function loadDropboxSyncStatus() {
+    return invokeDropboxFunction("dropbox-sync-status");
+  }
+
+  async function startDropboxAuthorization() {
+    const data = await invokeDropboxFunction("dropbox-oauth-start");
+    if (typeof data.authorizationUrl !== "string" || !data.authorizationUrl.startsWith("https://www.dropbox.com/")) {
+      throw new Error("Dropbox authorization URL is invalid.");
+    }
+    return data.authorizationUrl;
+  }
+
+  async function loadDropboxAdminContent() {
+    const [modulesResult, lessonsResult] = await Promise.all([
+      client.from("dropbox_course_modules")
+        .select("id,course_id,module_title,sort_order,is_available,updated_at")
+        .order("course_id").order("sort_order").order("module_title"),
+      client.from("dropbox_course_lessons")
+        .select("id,course_id,module_id,lesson_title,content_type,dropbox_file_name,mime_type,file_size,sort_order,is_published,is_available,updated_at")
+        .order("course_id").order("sort_order").order("lesson_title")
+    ]);
+    if (modulesResult.error) throw modulesResult.error;
+    if (lessonsResult.error) throw lessonsResult.error;
+    return { modules: modulesResult.data || [], lessons: lessonsResult.data || [] };
+  }
+
+  async function listDropboxLessons(courseId) {
+    return invokeDropboxFunction("dropbox-list-lessons", { courseId });
+  }
+
+  async function getDropboxContentLink(courseId, lessonId) {
+    return invokeDropboxFunction("dropbox-get-content-link", { courseId, lessonId });
+  }
+
+  async function setDropboxLessonPublished(lessonId, isPublished) {
+    const { data, error } = await client.from("dropbox_course_lessons")
+      .update({ is_published: Boolean(isPublished), updated_at: new Date().toISOString() })
+      .eq("id", lessonId)
+      .select("id,is_published")
+      .single();
+    if (error) throw error;
+    return data;
+  }
+
+  async function loadDropboxProgress(courseId) {
+    const { data, error } = await client.from("dropbox_lesson_progress")
+      .select("lesson_id,course_id,last_position_seconds,total_duration_seconds,completion_percentage,is_completed,last_watched_at")
+      .eq("course_id", courseId);
+    if (error) throw error;
+    return data || [];
+  }
+
+  async function saveDropboxProgress(lessonId, position, duration) {
+    const safePosition = Number.isFinite(Number(position)) ? Math.max(0, Number(position)) : 0;
+    const safeDuration = Number.isFinite(Number(duration)) ? Math.max(0, Number(duration)) : 0;
+    const { data, error } = await client.rpc("save_dropbox_lesson_progress", {
+      p_lesson_id: lessonId,
+      p_position_seconds: safePosition,
+      p_duration_seconds: safeDuration
+    });
+    if (error) throw error;
+    return Array.isArray(data) ? data[0] : data;
+  }
+
   window.skillUpSupabase = {
     client,
     formatAuthenticatorError,
@@ -448,12 +496,6 @@
     uploadCourseMaterial,
     createCourseMaterialSignedUrl,
     removeCourseMaterials,
-    createBunnyUpload,
-    createBunnyPlaybackUrl,
-    removeBunnyVideos,
-    initializeCoursePayment,
-    initializeBundlePayment,
-    verifyCoursePayment,
     loadCourseAccess,
     loadCourseBundleAccess,
     loadLearnerWorkspaces,
@@ -469,6 +511,18 @@
     saveReferralPayoutAccount,
     requestReferralWithdrawal,
     reviewReferralWithdrawal,
-    subscribeReferrals
+    subscribeReferrals,
+    initializeCoursePayment,
+    initializeBundlePayment,
+    verifyCoursePayment,
+    syncDropboxContent,
+    loadDropboxSyncStatus,
+    startDropboxAuthorization,
+    loadDropboxAdminContent,
+    listDropboxLessons,
+    getDropboxContentLink,
+    setDropboxLessonPublished,
+    loadDropboxProgress,
+    saveDropboxProgress
   };
 })();

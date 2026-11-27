@@ -151,6 +151,9 @@ h1, h2, h3 { font-family: var(--font-display); }
 .welcome-video-heading h2 { margin: 0; font-size: 19px; }
 .welcome-video-close { display: grid; width: 35px; height: 35px; place-items: center; border: 1px solid var(--line); border-radius: 50%; color: var(--deep); background: transparent; font-size: 23px; cursor: pointer; }
 .welcome-video { display: block; width: 100%; max-height: min(54vh, 460px); border-radius: 5px; background: #071819; }
+.welcome-video-audio-prompt { padding-top: 10px; }
+.welcome-video-audio-prompt[hidden] { display: none; }
+.welcome-video-audio-prompt p { margin: 0; color: var(--muted); font-size: 12px; }
 .welcome-video-footer { padding-top: 13px; }
 .welcome-video-footer p { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.5; }
 .welcome-video-footer .button { min-height: 42px; white-space: nowrap; }

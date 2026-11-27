@@ -1,14 +1,17 @@
 import { createClient } from "npm:@supabase/supabase-js@2";
 
+type PaymentServiceClient = ReturnType<typeof createClient<any>>;
+
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers": "authorization, apikey, content-type, x-client-info",
   "Access-Control-Allow-Methods": "POST, OPTIONS"
 };
-const COURSE_PRICE_NGN = 5000;
-const COURSE_PRICE_KOBO = COURSE_PRICE_NGN * 100;
-const BUNDLE_PRICE_NGN = 25000;
-const BUNDLE_PRICE_KOBO = BUNDLE_PRICE_NGN * 100;
+const COURSE_PRICE_USD = 5000;
+const COURSE_PRICE_CENTS = COURSE_PRICE_USD * 100;
+const BUNDLE_PRICE_USD = 25000;
+const BUNDLE_PRICE_CENTS = BUNDLE_PRICE_USD * 100;
+const USD_TO_NGN_RATE_URL = "https://open.er-api.com/v6/latest/USD";
 
 function respond(body: Record<string, unknown>, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -25,12 +28,30 @@ function learnerWorkspaceKey(userId: string) {
   return `learner:${userId}`;
 }
 
+async function fetchUsdToNgnRate() {
+  const response = await fetch(USD_TO_NGN_RATE_URL, {
+    headers: { Accept: "application/json" },
+    signal: AbortSignal.timeout(10000)
+  });
+  const result = await response.json().catch(() => null);
+  const rate = result?.rates?.NGN;
+  const updatedAt = Number(result?.time_last_update_unix);
+  const ageSeconds = Date.now() / 1000 - updatedAt;
+  if (!response.ok || result?.result !== "success" || result?.base_code !== "USD" ||
+      typeof rate !== "number" || !Number.isFinite(rate) || rate <= 0 ||
+      !Number.isFinite(updatedAt) || ageSeconds < -300 || ageSeconds > 48 * 60 * 60) {
+    throw new Error("The current USD/NGN exchange rate could not be verified. Please retry later.");
+  }
+  return rate;
+}
+
 async function saveVerifiedPurchase(
-  serviceClient: ReturnType<typeof createClient>,
+  serviceClient: PaymentServiceClient,
   userId: string,
   plan: "course" | "bundle",
   courseId: string | null,
   amount: number,
+  currency: string,
   reference: string
 ) {
   const { data: workspaceRow, error: loadError } = await serviceClient
@@ -47,6 +68,7 @@ async function saveVerifiedPurchase(
     plan,
     purchasedAt: new Date().toISOString(),
     amount,
+    currency,
     status: "Successful",
     receipt: reference,
     method: "Paystack"
@@ -88,14 +110,14 @@ Deno.serve(async (request) => {
       return respond({ error: "Add PAYSTACK_SECRET_KEY to the Supabase Edge Function secrets." }, 500);
     }
 
-    const userClient = createClient(supabaseUrl, anonKey, {
+    const userClient = createClient<any>(supabaseUrl, anonKey, {
       global: { headers: { Authorization: authHeader } }
     });
     const { data: userResult, error: authError } = await userClient.auth.getUser();
     const user = userResult?.user;
     if (authError || !user?.email) return respond({ error: "Your session is invalid or has no email address." }, 401);
 
-    const serviceClient = createClient(supabaseUrl, serviceRoleKey, {
+    const serviceClient = createClient<any>(supabaseUrl, serviceRoleKey, {
       auth: { autoRefreshToken: false, persistSession: false }
     });
     const { data: profile, error: profileError } = await serviceClient
@@ -136,7 +158,29 @@ Deno.serve(async (request) => {
         const modules = typeof course?.modules === "string"
           ? course.modules.split(/\r?\n/).map((module: string) => module.trim()).filter(Boolean)
           : [];
-        if (!course || modules.length < 2) {
+        const isDropboxCourse = course?.dropboxManaged === true ||
+          (typeof course?.dropboxFolderId === "string" && course.dropboxFolderId.length > 0);
+        let hasPaidContent = Boolean(course && modules.length >= 2);
+        if (course && isDropboxCourse) {
+          const [moduleResult, lessonResult] = await Promise.all([
+            serviceClient.from("dropbox_course_modules")
+              .select("id", { count: "exact", head: true })
+              .eq("course_id", courseId)
+              .eq("is_available", true),
+            serviceClient.from("dropbox_course_lessons")
+              .select("id", { count: "exact", head: true })
+              .eq("course_id", courseId)
+              .eq("is_available", true)
+              .eq("is_published", true)
+              .eq("sync_status", "synced")
+          ]);
+          if (moduleResult.error || lessonResult.error) {
+            console.error("Could not verify available Dropbox course content:", moduleResult.error?.message || lessonResult.error?.message);
+            return respond({ error: "Could not verify this course's available lessons." }, 500);
+          }
+          hasPaidContent = (moduleResult.count || 0) > 0 && (lessonResult.count || 0) > 0;
+        }
+        if (!course || !hasPaidContent) {
           return respond({ error: "This published course does not have paid modules available yet." }, 404);
         }
       } else if (!courses.some((item: Record<string, unknown>) => item.status === "Published")) {
@@ -189,8 +233,8 @@ Deno.serve(async (request) => {
         },
         body: JSON.stringify({
           email: user.email,
-          amount: plan === "bundle" ? BUNDLE_PRICE_KOBO : COURSE_PRICE_KOBO,
-          currency: "NGN",
+          amount: plan === "bundle" ? BUNDLE_PRICE_CENTS : COURSE_PRICE_CENTS,
+          currency: "USD",
           callback_url: callback.href,
           metadata: {
             user_id: user.id,
@@ -213,8 +257,8 @@ Deno.serve(async (request) => {
         user_id: user.id,
         course_id: plan === "course" ? courseId : null,
         plan,
-        amount_kobo: plan === "bundle" ? BUNDLE_PRICE_KOBO : COURSE_PRICE_KOBO,
-        currency: "NGN",
+        amount_kobo: plan === "bundle" ? BUNDLE_PRICE_CENTS : COURSE_PRICE_CENTS,
+        currency: "USD",
         status: "pending",
         created_at: new Date().toISOString()
       }, { onConflict: "reference" });
@@ -235,16 +279,19 @@ Deno.serve(async (request) => {
 
       const { data: payment, error: paymentError } = await serviceClient
         .from("course_payments")
-        .select("reference,user_id,course_id,plan,amount_kobo,currency,status")
+        .select("reference,user_id,course_id,plan,amount_kobo,currency,usd_to_ngn_rate,status")
         .eq("reference", reference)
         .eq("user_id", user.id)
         .maybeSingle();
       if (paymentError) return respond({ error: "Could not verify your payment record." }, 500);
       if (!payment) return respond({ error: "This payment reference does not belong to your account." }, 404);
       const plan = payment.plan === "bundle" ? "bundle" : "course";
-      const expectedAmountKobo = plan === "bundle" ? BUNDLE_PRICE_KOBO : COURSE_PRICE_KOBO;
-      const amountNgn = expectedAmountKobo / 100;
-      if (payment.amount_kobo !== expectedAmountKobo || payment.currency !== "NGN") {
+      const expectedAmountCents = plan === "bundle" ? BUNDLE_PRICE_CENTS : COURSE_PRICE_CENTS;
+      const paymentCurrency = payment.currency === "USD" || payment.currency === "NGN"
+        ? payment.currency
+        : null;
+      const paymentAmount = expectedAmountCents / 100;
+      if (payment.amount_kobo !== expectedAmountCents || !paymentCurrency) {
         return respond({ error: "The payment amount does not match the selected access plan." }, 409);
       }
       if (payment.status === "refunded") {
@@ -294,8 +341,8 @@ Deno.serve(async (request) => {
           verified?.status === true &&
           transaction?.status === "success" &&
           transaction?.reference === reference &&
-          transaction?.amount === expectedAmountKobo &&
-          transaction?.currency === "NGN" &&
+          transaction?.amount === expectedAmountCents &&
+          transaction?.currency === paymentCurrency &&
           String(transaction?.customer?.email || "").toLowerCase() === user.email.toLowerCase() &&
           transactionMetadata?.user_id === user.id &&
           (transactionMetadata?.plan === plan ||
@@ -336,7 +383,7 @@ Deno.serve(async (request) => {
         ? await serviceClient.from("course_bundle_access").upsert({
           user_id: user.id,
           payment_reference: reference,
-          amount_kobo: BUNDLE_PRICE_KOBO,
+          amount_kobo: BUNDLE_PRICE_CENTS,
           status: "active",
           granted_at: new Date().toISOString(),
           updated_at: new Date().toISOString()
@@ -346,7 +393,7 @@ Deno.serve(async (request) => {
           course_id: payment.course_id,
           source: "paystack",
           payment_reference: reference,
-          amount_kobo: COURSE_PRICE_KOBO,
+          amount_kobo: COURSE_PRICE_CENTS,
           status: "active",
           granted_at: new Date().toISOString(),
           updated_at: new Date().toISOString()
@@ -357,28 +404,99 @@ Deno.serve(async (request) => {
       }
 
       try {
-        await saveVerifiedPurchase(serviceClient, user.id, plan, payment.course_id, amountNgn, reference);
+        await saveVerifiedPurchase(
+          serviceClient,
+          user.id,
+          plan,
+          payment.course_id,
+          paymentAmount,
+          paymentCurrency,
+          reference
+        );
       } catch (error) {
         console.error("Could not synchronize the verified course purchase:", error);
-        return respond({ error: "Your payment is confirmed and access is active, but the purchase history could not be refreshed." }, 500);
+        return respond({
+          error: "Your payment is confirmed and access is active, but the purchase history could not be refreshed.",
+          paymentConfirmed: true
+        }, 500);
+      }
+
+      const { data: attribution, error: attributionError } = await serviceClient
+        .from("referral_attributions")
+        .select("referrer_user_id")
+        .eq("referred_user_id", user.id)
+        .maybeSingle();
+      if (attributionError) {
+        console.error("Could not check the verified payment referral attribution:", attributionError.message);
+        return respond({
+          error: "Your payment is confirmed and access is active, but its referral could not be recorded. Contact support with your reference.",
+          paymentConfirmed: true
+        }, 500);
+      }
+
+      let referralAmountNgn = paymentAmount;
+      if (attribution && paymentCurrency === "USD") {
+        let usdToNgnRate = Number(payment.usd_to_ngn_rate);
+        if (!Number.isFinite(usdToNgnRate) || usdToNgnRate <= 0) {
+          try {
+            usdToNgnRate = await fetchUsdToNgnRate();
+          } catch (error) {
+            console.error("Could not load the USD/NGN rate for referral commission:", error);
+            return respond({
+              error: "Your payment is confirmed and access is active, but the referral commission could not be converted to NGN. Contact support with your reference.",
+              paymentConfirmed: true
+            }, 503);
+          }
+          const { error: rateSaveError } = await serviceClient.from("course_payments")
+            .update({ usd_to_ngn_rate: usdToNgnRate })
+            .eq("reference", reference)
+            .eq("user_id", user.id)
+            .is("usd_to_ngn_rate", null);
+          if (rateSaveError) {
+            console.error("Could not save the verified payment's USD/NGN rate:", rateSaveError.message);
+            return respond({
+              error: "Your payment is confirmed and access is active, but its referral conversion rate could not be saved. Contact support with your reference.",
+              paymentConfirmed: true
+            }, 500);
+          }
+          const { data: savedRate, error: savedRateError } = await serviceClient.from("course_payments")
+            .select("usd_to_ngn_rate")
+            .eq("reference", reference)
+            .eq("user_id", user.id)
+            .single();
+          if (savedRateError || !Number.isFinite(Number(savedRate?.usd_to_ngn_rate)) ||
+              Number(savedRate?.usd_to_ngn_rate) <= 0) {
+            console.error("Could not load the saved USD/NGN rate:", savedRateError?.message || "Invalid stored rate.");
+            return respond({
+              error: "Your payment is confirmed and access is active, but its referral conversion rate could not be loaded. Contact support with your reference.",
+              paymentConfirmed: true
+            }, 500);
+          }
+          usdToNgnRate = Number(savedRate.usd_to_ngn_rate);
+        }
+        referralAmountNgn = Math.round(paymentAmount * usdToNgnRate * 100) / 100;
       }
 
       const { error: referralError } = await serviceClient.rpc("record_referral_conversion", {
         p_referred_user_id: user.id,
         p_course_id: plan === "bundle" ? "ALL_COURSES" : payment.course_id,
         p_payment_id: reference,
-        p_amount: amountNgn
+        p_amount: referralAmountNgn
       });
       if (referralError) {
         console.error("Could not record the verified referral commission:", referralError.message);
-        return respond({ error: "Your payment is confirmed and access is active, but the referral commission could not be recorded. Contact support with your reference." }, 500);
+        return respond({
+          error: "Your payment is confirmed and access is active, but the referral commission could not be recorded. Contact support with your reference.",
+          paymentConfirmed: true
+        }, 500);
       }
 
       return respond({
         plan,
         courseId: payment.course_id,
         reference,
-        amount: amountNgn,
+        amount: paymentAmount,
+        currency: paymentCurrency,
         status: "Successful"
       });
     }
