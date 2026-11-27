@@ -919,7 +919,7 @@ function renderFinance() {
   const pendingRequests = state.enrollmentRequests.filter((request) => request.status === "Pending").length;
   const totals = [
     ["Historical paid value", paymentTotalsLabel(successful), `${successful.length} successful payments · grouped by currency`],
-    ["Online course checkout", "Active · USD", "Single course $5,000 · all courses $25,000"],
+    ["Online course checkout", "Active · NGN", "Single course ₦5,000 · all courses ₦25,000"],
     ["Legacy enrollment requests", pendingRequests, "Records retained for history"]
   ];
   const search = activeFilters.search.toLowerCase();
@@ -929,7 +929,7 @@ function renderFinance() {
   const requestRows = state.enrollmentRequests.map((request) => `<tr><td><strong>${escapeHTML(request.student)}</strong><small class="muted"><br>${escapeHTML(request.email)}</small></td><td>${escapeHTML(request.course)}</td><td>${dateLabel(request.requested_at?.slice(0, 10))}</td><td>${statusBadge(request.status)}</td><td>Legacy record</td></tr>`).join("");
   const toolbar = `<div class="toolbar-left"><div class="search-field"><input type="search" data-filter="search" placeholder="Search transactions…" value="${escapeHTML(activeFilters.search)}" aria-label="Search transactions"></div><select class="field-control" data-filter="status" aria-label="Filter payment status"><option>All</option>${["Successful", "Pending", "Failed", "Refunded"].map((item) => `<option${activeFilters.status === item ? " selected" : ""}>${item}</option>`).join("")}</select></div><div class="toolbar-right"><button class="button button-soft button-small" data-action="export-payments">↓ Financial CSV</button></div>`;
   return `${heading("Payments & finance", "Review verified payments and historical records in their original currencies.")}
-    <div class="inline-note"><span>ⓘ</span><div><strong>Course checkout is in USD.</strong> Historical NGN payment records and referral balances remain in NGN.</div></div>
+    <div class="inline-note"><span>ⓘ</span><div><strong>New course checkout is in NGN.</strong> Older payment records remain displayed in their original currency; referral balances remain in NGN.</div></div>
     <div class="summary-cards">${totals.map(([label, value, foot]) => `<div class="summary-card"><span>${label}</span><strong>${value}</strong><small>${foot}</small></div>`).join("")}</div>
     ${tableShell(toolbar, ["Enrollment record", "Student", "Course", "Recorded value", "Record type", "Date", "Status", "Action"], rows, "No enrollment records match these filters.")}
     <section class="panel data-panel"><div class="panel-header"><div><h2>Legacy enrollment requests</h2><p>${pendingRequests} records on file</p></div></div><div class="inline-note"><span>ⓘ</span><div>These requests were submitted before published courses became free. This history is read-only and no longer grants access.</div></div><div class="table-wrap"><table class="data-table"><thead><tr><th>Learner</th><th>Course</th><th>Requested</th><th>Status</th><th>Record</th></tr></thead><tbody>${requestRows || `<tr><td class="table-empty" colspan="5">No enrollment requests.</td></tr>`}</tbody></table></div></section>`;
@@ -1059,9 +1059,9 @@ function renderAdminSecurity() {
         <div class="security-action-row"><button class="button button-soft button-small" data-action="edit-legal">Edit privacy policy &amp; terms</button></div>
         <p class="security-help">Published notices are available from the public website footer. Review policy accuracy before publication.</p>
       </section>
-      <section class="settings-card"><h2>Connected services &amp; recent activity</h2><p>Course checkout is active in USD. Email delivery is not configured.</p>
+      <section class="settings-card"><h2>Connected services &amp; recent activity</h2><p>Course checkout is active in NGN. Email delivery is not configured.</p>
         <div class="setting-row"><div><strong>Course enrollment</strong><small>Enrollment requests and approvals are synced</small></div>${statusBadge("Connected")}</div>
-        <div class="setting-row"><div><strong>Online course payments</strong><small>Paystack checkout in USD</small></div>${statusBadge("Active")}</div>
+        <div class="setting-row"><div><strong>Online course payments</strong><small>Paystack checkout in NGN</small></div>${statusBadge("Active")}</div>
         <div class="setting-row"><div><strong>Email notifications</strong><small>Email delivery provider is not configured</small></div>${statusBadge("Not connected")}</div>
         <div class="activity-list">${audit || `<div class="empty-state">No activity recorded yet.</div>`}</div>
       </section>
@@ -1514,7 +1514,11 @@ async function handleAction(action, id) {
       break;
     case "admin-enable-mfa": {
       try {
-        const { data, error } = await supabaseClient.client.auth.mfa.enroll({ factorType: "totp", friendlyName: "Skill Up Hub administrator account" });
+        const { data, error } = await supabaseClient.client.auth.mfa.enroll({
+          factorType: "totp",
+          friendlyName: "Skill Up Hub administrator account",
+          issuer: "Skill Up Hub"
+        });
         if (error) throw error;
         adminPendingMfaFactor = { id: data.id };
         const qr = /^data:image\/svg\+xml(?:;|,)/i.test(String(data.totp?.qr_code || "")) ? `<img class="mfa-qr-code" src="${escapeHTML(data.totp.qr_code)}" alt="Authenticator setup QR code">` : "";

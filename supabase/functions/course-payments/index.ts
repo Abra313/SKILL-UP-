@@ -7,10 +7,10 @@ const corsHeaders = {
   "Access-Control-Allow-Headers": "authorization, apikey, content-type, x-client-info",
   "Access-Control-Allow-Methods": "POST, OPTIONS"
 };
-const COURSE_PRICE_USD = 5000;
-const COURSE_PRICE_CENTS = COURSE_PRICE_USD * 100;
-const BUNDLE_PRICE_USD = 25000;
-const BUNDLE_PRICE_CENTS = BUNDLE_PRICE_USD * 100;
+const COURSE_PRICE_NGN = 5000;
+const COURSE_PRICE_KOBO = COURSE_PRICE_NGN * 100;
+const BUNDLE_PRICE_NGN = 25000;
+const BUNDLE_PRICE_KOBO = BUNDLE_PRICE_NGN * 100;
 const USD_TO_NGN_RATE_URL = "https://open.er-api.com/v6/latest/USD";
 
 function respond(body: Record<string, unknown>, status = 200) {
@@ -233,8 +233,8 @@ Deno.serve(async (request) => {
         },
         body: JSON.stringify({
           email: user.email,
-          amount: plan === "bundle" ? BUNDLE_PRICE_CENTS : COURSE_PRICE_CENTS,
-          currency: "USD",
+          amount: plan === "bundle" ? BUNDLE_PRICE_KOBO : COURSE_PRICE_KOBO,
+          currency: "NGN",
           callback_url: callback.href,
           metadata: {
             user_id: user.id,
@@ -257,8 +257,8 @@ Deno.serve(async (request) => {
         user_id: user.id,
         course_id: plan === "course" ? courseId : null,
         plan,
-        amount_kobo: plan === "bundle" ? BUNDLE_PRICE_CENTS : COURSE_PRICE_CENTS,
-        currency: "USD",
+        amount_kobo: plan === "bundle" ? BUNDLE_PRICE_KOBO : COURSE_PRICE_KOBO,
+        currency: "NGN",
         status: "pending",
         created_at: new Date().toISOString()
       }, { onConflict: "reference" });
@@ -286,12 +286,12 @@ Deno.serve(async (request) => {
       if (paymentError) return respond({ error: "Could not verify your payment record." }, 500);
       if (!payment) return respond({ error: "This payment reference does not belong to your account." }, 404);
       const plan = payment.plan === "bundle" ? "bundle" : "course";
-      const expectedAmountCents = plan === "bundle" ? BUNDLE_PRICE_CENTS : COURSE_PRICE_CENTS;
+      const expectedAmountKobo = plan === "bundle" ? BUNDLE_PRICE_KOBO : COURSE_PRICE_KOBO;
       const paymentCurrency = payment.currency === "USD" || payment.currency === "NGN"
         ? payment.currency
         : null;
-      const paymentAmount = expectedAmountCents / 100;
-      if (payment.amount_kobo !== expectedAmountCents || !paymentCurrency) {
+      const paymentAmount = expectedAmountKobo / 100;
+      if (payment.amount_kobo !== expectedAmountKobo || !paymentCurrency) {
         return respond({ error: "The payment amount does not match the selected access plan." }, 409);
       }
       if (payment.status === "refunded") {
@@ -341,7 +341,7 @@ Deno.serve(async (request) => {
           verified?.status === true &&
           transaction?.status === "success" &&
           transaction?.reference === reference &&
-          transaction?.amount === expectedAmountCents &&
+          transaction?.amount === expectedAmountKobo &&
           transaction?.currency === paymentCurrency &&
           String(transaction?.customer?.email || "").toLowerCase() === user.email.toLowerCase() &&
           transactionMetadata?.user_id === user.id &&
@@ -383,7 +383,7 @@ Deno.serve(async (request) => {
         ? await serviceClient.from("course_bundle_access").upsert({
           user_id: user.id,
           payment_reference: reference,
-          amount_kobo: BUNDLE_PRICE_CENTS,
+          amount_kobo: BUNDLE_PRICE_KOBO,
           status: "active",
           granted_at: new Date().toISOString(),
           updated_at: new Date().toISOString()
@@ -393,7 +393,7 @@ Deno.serve(async (request) => {
           course_id: payment.course_id,
           source: "paystack",
           payment_reference: reference,
-          amount_kobo: COURSE_PRICE_CENTS,
+          amount_kobo: COURSE_PRICE_KOBO,
           status: "active",
           granted_at: new Date().toISOString(),
           updated_at: new Date().toISOString()

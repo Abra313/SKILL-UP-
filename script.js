@@ -12,31 +12,14 @@ welcomeVideo.play().catch(async () => {
   welcomeVideoAudioPrompt.hidden = false;
   try {
     await welcomeVideo.play();
-    welcomeVideoAudioStatus.textContent = "The video is playing muted. Click or tap the video to turn sound on.";
+    welcomeVideoAudioStatus.textContent = "Autoplay with sound was blocked by your browser. Use the player controls to turn sound on.";
   } catch {
-    welcomeVideoAudioStatus.textContent = "Click or tap the video to start playback with sound.";
+    welcomeVideoAudioStatus.textContent = "Autoplay was blocked by your browser. Use the player controls to start the video and turn sound on.";
   }
 });
 welcomeVideoDialog.addEventListener("close", () => welcomeVideo.pause());
-
-async function enableWelcomeVideoSound() {
-  if (welcomeVideoAudioPrompt.hidden) return;
-  welcomeVideo.muted = false;
-  try {
-    await welcomeVideo.play();
-    welcomeVideoAudioPrompt.hidden = true;
-  } catch {
-    welcomeVideo.muted = true;
-    welcomeVideoAudioStatus.textContent = "Sound is still blocked. Check your browser's autoplay permissions.";
-  }
-}
-
-welcomeVideo.addEventListener("pointerdown", () => void enableWelcomeVideoSound());
-welcomeVideo.addEventListener("keydown", (event) => {
-  if (event.key === "Enter" || event.key === " ") {
-    event.preventDefault();
-    void enableWelcomeVideoSound();
-  }
+welcomeVideo.addEventListener("volumechange", () => {
+  if (!welcomeVideo.muted) welcomeVideoAudioPrompt.hidden = true;
 });
 
 menuToggle.addEventListener("click", () => {

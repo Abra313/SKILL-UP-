@@ -200,7 +200,7 @@ a { color: inherit; text-decoration: none; }
 .lesson-material-preview summary { padding: 8px 10px; color: var(--learner-teal); cursor: pointer; font-size: 12px; font-weight: 700; }
 .lesson-material-player { display: grid; gap: 8px; padding: 0 10px 10px; color: #77857e; font-size: 12px; }
 .lesson-material-player video, .lesson-material-player iframe { width: 100%; border: 0; border-radius: 4px; background: #111; }
-.lesson-material-player video { max-height: 420px; }
+.lesson-material-player video { max-height: 420px; object-fit: contain; }
 .lesson-material-player iframe { min-height: min(70vh, 650px); background: white; }
 .lesson-material-player a { color: var(--learner-teal); font-weight: 700; }
 .locked-state { padding: 30px 18px; border: 1px dashed #dfe7df; border-radius: 5px; background: #fafcf8; text-align: center; }
@@ -520,8 +520,8 @@ a { color: inherit; text-decoration: none; }
 .dropbox-classroom-main, .dropbox-classroom-sidebar { display: grid; min-width: 0; gap: 14px; }
 .classroom-player-card, .classroom-section, .classroom-side-card { overflow: hidden; border: 1px solid var(--learner-line); border-radius: 6px; background: var(--learner-paper); }
 .classroom-player-frame { display: grid; min-height: 240px; aspect-ratio: 16 / 9; place-items: center; overflow: hidden; background: #101716; }
-.classroom-video-stage { width: 100%; height: 100%; display: flex; flex-direction: column; justify-content: center; }
-.classroom-video-stage video { display: block; width: 100%; max-height: 100%; flex: 1 1 auto; background: #101716; }
+.classroom-video-stage { display: grid; width: 100%; height: 100%; min-height: 0; grid-template-rows: minmax(0, 1fr) auto; }
+.classroom-video-stage video { display: block; width: 100%; height: 100%; min-height: 0; background: #101716; object-fit: contain; }
 .classroom-video-footer { display: flex; min-height: 29px; align-items: center; justify-content: space-between; gap: 10px; padding: 5px 10px; background: #101716; }
 .classroom-player-status { min-height: 14px; margin: 0; color: #e6eee8; font-size: 11px; }
 .classroom-video-footer .learner-link-button { color: #d3e2d9; font-size: 11px; }

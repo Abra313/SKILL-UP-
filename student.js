@@ -4,8 +4,8 @@ if (!currentUser) return;
 const supabaseClient = window.skillUpSupabase;
 const LEARNER_ID = currentUser.id;
 const COURSE_INSTRUCTOR = "Skill Up Hub Team";
-const COURSE_ACCESS_PRICE_USD = 5000;
-const ALL_COURSES_PRICE_USD = 25000;
+const COURSE_ACCESS_PRICE_NGN = 5000;
+const ALL_COURSES_PRICE_NGN = 25000;
 const learnerContent = document.querySelector("#learner-content");
 const learnerSidebar = document.querySelector("#learner-sidebar");
 const learnerModal = document.querySelector("#learner-modal-layer");
@@ -435,9 +435,9 @@ function renderCatalogBilling(publishedCourses) {
     `<option value="${escapeLearner(course.id)}"${course.id === billingCourseId ? " selected" : ""}>${escapeLearner(course.title)}</option>`
   ).join("");
   const singleCoursePlan = payableCourses.length
-    ? `<article class="course-plan-card"><span class="course-plan-tag">SINGLE COURSE</span><h3>Build skills in one subject</h3><p class="course-plan-summary">Get complete access to one course and all its learning materials.</p><div class="course-plan-price"><strong>${learnerMoneyInCurrency(COURSE_ACCESS_PRICE_USD, "USD")}</strong><span>one-time</span></div><label class="course-plan-select-label" for="billing-course-select">Choose a course</label><select class="course-plan-select" id="billing-course-select" data-billing-course>${courseOptions}</select><ul class="course-plan-benefits"><li>Every module and lesson</li><li>Videos, PDFs and course resources</li><li>Assignments, quizzes and progress tracking</li></ul>${button("Continue with this course", "pay-selected-course", "", "primary")}</article>`
+    ? `<article class="course-plan-card"><span class="course-plan-tag">SINGLE COURSE</span><h3>Build skills in one subject</h3><p class="course-plan-summary">Get complete access to one course and all its learning materials.</p><div class="course-plan-price"><strong>${learnerMoney(COURSE_ACCESS_PRICE_NGN)}</strong><span>one-time</span></div><label class="course-plan-select-label" for="billing-course-select">Choose a course</label><select class="course-plan-select" id="billing-course-select" data-billing-course>${courseOptions}</select><ul class="course-plan-benefits"><li>Every module and lesson</li><li>Videos, PDFs and course resources</li><li>Assignments, quizzes and progress tracking</li></ul>${button("Continue with this course", "pay-selected-course", "", "primary")}</article>`
     : "";
-  return `<section class="learner-panel course-purchase-panel catalog-billing"><header class="course-purchase-header"><div><span class="learner-kicker">COURSE ACCESS</span><h2>Choose how you want to learn</h2><p>Compare the plans and select the access that works for you. All payments are one-time.</p></div><span class="course-payment-secure">Secure checkout · USD</span></header><div class="learner-panel-body"><div class="course-plan-grid${singleCoursePlan ? "" : " course-plan-grid-single"}">${singleCoursePlan}<article class="course-plan-card course-plan-featured"><span class="course-plan-recommendation">BEST VALUE</span><span class="course-plan-tag">ALL-COURSE ACCESS</span><h3>Learn across the catalog</h3><p class="course-plan-summary">A single plan for learners ready to explore more topics.</p><div class="course-plan-price"><strong>${learnerMoneyInCurrency(ALL_COURSES_PRICE_USD, "USD")}</strong><span>one-time</span></div><ul class="course-plan-benefits"><li>Access to all published courses</li><li>Full course materials and activities</li><li>One payment, no recurring fees</li></ul>${button("Choose all-course access", "pay-all-courses", "", "primary")}</article></div></div></section>`;
+  return `<section class="learner-panel course-purchase-panel catalog-billing"><header class="course-purchase-header"><div><span class="learner-kicker">COURSE ACCESS</span><h2>Choose how you want to learn</h2><p>Compare the plans and select the access that works for you. All payments are one-time.</p></div><span class="course-payment-secure">Secure checkout · NGN</span></header><div class="learner-panel-body"><div class="course-plan-grid${singleCoursePlan ? "" : " course-plan-grid-single"}">${singleCoursePlan}<article class="course-plan-card course-plan-featured"><span class="course-plan-recommendation">BEST VALUE</span><span class="course-plan-tag">ALL-COURSE ACCESS</span><h3>Learn across the catalog</h3><p class="course-plan-summary">A single plan for learners ready to explore more topics.</p><div class="course-plan-price"><strong>${learnerMoney(ALL_COURSES_PRICE_NGN)}</strong><span>one-time</span></div><ul class="course-plan-benefits"><li>Access to all published courses</li><li>Full course materials and activities</li><li>One payment, no recurring fees</li></ul>${button("Choose all-course access", "pay-all-courses", "", "primary")}</article></div></div></section>`;
 }
 
 function courseDetails(course) {
@@ -532,15 +532,22 @@ function isDropboxCourse(id) {
 
 async function loadDropboxLessons(courseId, force = false, renderWhileLoading = true) {
   if (!isDropboxCourse(courseId) || dropboxLessonPromises.has(courseId)) return;
-  if (dropboxLessonsByCourse.has(courseId) && !force) return;
+  if (dropboxLessonsByCourse.has(courseId) && !force) {
+    const selectedId = selectedDropboxLessonByCourse.get(courseId);
+    if (activeLearnerView === "course" && certificateFocus === courseId && selectedId) {
+      void loadDropboxContentLink(courseId, selectedId);
+    }
+    return;
+  }
   dropboxLessonErrors.delete(courseId);
   const promise = (async () => {
     try {
-      const [lessons, progress] = await Promise.all([
-        supabaseClient.listDropboxLessons(courseId),
-        supabaseClient.loadDropboxProgress(courseId)
-      ]);
-      if (!Array.isArray(lessons.modules) || !Array.isArray(progress)) {
+      const progressPromise = supabaseClient.loadDropboxProgress(courseId).then(
+        (progress) => ({ progress }),
+        (error) => ({ error })
+      );
+      const lessons = await supabaseClient.listDropboxLessons(courseId);
+      if (!Array.isArray(lessons.modules)) {
         throw new Error("Dropbox returned an invalid lesson response.");
       }
       lessons.modules = introductionFirst(lessons.modules, (module) => module.title)
@@ -549,6 +556,19 @@ async function loadDropboxLessons(courseId, force = false, renderWhileLoading = 
           lessons: introductionFirst(module.lessons, (lesson) => lesson.title)
         }));
       dropboxLessonsByCourse.set(courseId, lessons);
+      const firstAccessibleVideo = lessons.modules
+        .flatMap((module) => module.lessons)
+        .find((lesson) => lesson.contentType === "video" &&
+          (ownsCourse(courseId) || lesson.isFreePreview));
+      if (firstAccessibleVideo) {
+        void loadDropboxContentLink(courseId, firstAccessibleVideo.id);
+      }
+      const progressResult = await progressPromise;
+      if (progressResult.error) throw progressResult.error;
+      const progress = progressResult.progress;
+      if (!Array.isArray(progress)) {
+        throw new Error("Dropbox returned an invalid progress response.");
+      }
       dropboxProgressByCourse.set(courseId, progress);
       const allLessons = lessons.modules.flatMap((module) => module.lessons);
       const selectedId = selectedDropboxLessonByCourse.get(courseId);
@@ -664,7 +684,7 @@ function renderDropboxCourseRoom(course) {
       : selectedError ? `<div class="classroom-player-placeholder"><strong>This lesson could not be loaded.</strong><p>${escapeLearner(selectedError)}</p><button class="learner-button learner-button-primary" data-action="retry-dropbox-content" data-id="${escapeLearner(selected.id)}" data-course-id="${escapeLearner(course.id)}">Try again</button></div>`
         : !selectedContent ? `<div class="classroom-player-placeholder" role="status">Preparing lesson…</div>`
           : selectedContent.contentType === "video" && selectedContent.mimeType?.startsWith("video/")
-            ? `<div class="classroom-video-stage"><video controls playsinline preload="metadata" src="${escapeLearner(selectedContent.url)}" data-dropbox-player data-dropbox-course-id="${escapeLearner(course.id)}" data-dropbox-lesson-id="${escapeLearner(selected.id)}"><a href="${escapeLearner(selectedContent.url)}">Open video</a></video><div class="classroom-video-footer"><p class="classroom-player-status" data-dropbox-video-status role="status"></p><button class="learner-link-button" data-action="retry-dropbox-content" data-id="${escapeLearner(selected.id)}" data-course-id="${escapeLearner(course.id)}">Refresh video link</button></div></div>`
+            ? `<div class="classroom-video-stage"><video controls playsinline preload="auto" controlslist="nodownload" disablepictureinpicture poster="${escapeLearner(course.thumbnail || "")}" src="${escapeLearner(selectedContent.url)}" data-dropbox-player data-dropbox-course-id="${escapeLearner(course.id)}" data-dropbox-lesson-id="${escapeLearner(selected.id)}"></video><div class="classroom-video-footer"><p class="classroom-player-status" data-dropbox-video-status role="status"></p><button class="learner-link-button" data-action="retry-dropbox-content" data-id="${escapeLearner(selected.id)}" data-course-id="${escapeLearner(course.id)}">Refresh video link</button></div></div>`
             : selectedContent.mimeType === "application/pdf"
               ? `<iframe class="classroom-document-frame" src="${escapeLearner(selectedContent.url)}" title="${escapeLearner(selected.title)}" loading="lazy"></iframe>`
               : `<div class="classroom-player-placeholder"><span class="classroom-material-icon" aria-hidden="true">▧</span><strong>${escapeLearner(selected.fileName)}</strong><p>This material opens in a new tab.</p><a class="learner-button learner-button-primary" href="${escapeLearner(selectedContent.url)}" target="_blank" rel="noopener noreferrer">Open learning material ↗</a></div>`;
@@ -897,7 +917,7 @@ async function loadLessonMaterialPreview(details) {
     if (material.mimeType === "application/pdf") {
       preview.innerHTML = `<iframe src="${escapeLearner(url)}" title="${escapeLearner(material.fileName)}" loading="lazy"></iframe><a href="${escapeLearner(url)}" target="_blank" rel="noopener noreferrer">Open PDF in a new tab ↗</a>`;
     } else if (["video/mp4", "video/quicktime", "video/webm"].includes(material.mimeType)) {
-      preview.innerHTML = `<video controls playsinline preload="metadata" src="${escapeLearner(url)}"><a href="${escapeLearner(url)}">Open video</a></video>`;
+      preview.innerHTML = `<video controls playsinline preload="auto" controlslist="nodownload" disablepictureinpicture poster="${escapeLearner(course.thumbnail || "")}" src="${escapeLearner(url)}"></video>`;
     } else {
       throw new Error("This file type cannot be previewed.");
     }
@@ -1117,11 +1137,6 @@ function renderProfile() {
         <div class="security-section-divider"><strong>Data requests</strong></div>${requests || empty("No privacy requests yet.")}<div class="security-action-row" style="margin-top:10px">${button("Request correction", "privacy-request", "", "soft", 'data-type="correction"')}${button("Restrict processing", "privacy-request", "", "soft", 'data-type="restriction"')}${button("Report a privacy concern", "privacy-request", "", "soft", 'data-type="privacy_concern"')}${button("Request account deletion", "privacy-request", "", "danger", 'data-type="account_deletion"')}</div>
         <p class="security-description">Requests are recorded for review; deletion and correction are not completed automatically. No data-retention schedule is configured in this portal yet.</p>
       </div></section>
-      <section class="learner-panel security-center-card"><div class="learner-panel-body"><div class="security-card-heading"><span class="security-card-icon">♧</span><div><h2>Alerts &amp; legal</h2><p>Understand what is currently connected.</p></div></div>
-        <div class="security-section-divider"><strong>Privacy &amp; legal</strong></div>
-        <div class="security-action-row"><a class="learner-button learner-button-soft" href="index.html?legal=privacyPolicy">Privacy policy</a><a class="learner-button learner-button-soft" href="index.html?legal=terms">Terms of service</a><a class="learner-button learner-button-soft" href="mailto:hello@skill-up.ng?subject=Privacy%20concern">Contact privacy support</a></div>
-        <p class="security-description">Cookie policy and data-retention policy have not been published. Use privacy support for questions or a data-protection contact request.</p>
-      </div></section>
     </div>
     <section class="learner-panel" style="margin-top:14px"><header class="learner-panel-header"><div><h2>Purchase history</h2><p>Your enrollment records synced to your account</p></div><button class="learner-link-button" data-action="export-purchases">Download CSV ↓</button></header><div class="learner-panel-body"><div class="activity-list">${purchases || empty("No course purchases recorded.")}</div></div></section>`;
 }
@@ -1321,13 +1336,20 @@ function startDropboxPlaybackTracking() {
   const status = video.parentElement.querySelector("[data-dropbox-video-status]");
   const progress = (dropboxProgressByCourse.get(courseId) || []).find((item) => item.lesson_id === lessonId);
   video.addEventListener("loadedmetadata", () => {
+    if (video.videoWidth === 0 || video.videoHeight === 0) {
+      if (status) status.textContent = "This file has no video track supported by your browser. Re-encode it as H.264 MP4 with AAC audio.";
+      return;
+    }
     if (progress?.last_position_seconds > 0 && progress.last_position_seconds < video.duration - 5) {
       video.currentTime = progress.last_position_seconds;
     }
     if (status) status.textContent = "";
   }, { once: true });
+  video.addEventListener("loadeddata", () => {
+    if (status && video.videoWidth > 0 && video.videoHeight > 0) status.textContent = "";
+  }, { once: true });
   video.addEventListener("error", () => {
-    if (status) status.textContent = "Video playback failed. Refresh the secure lesson link and try again.";
+    if (status) status.textContent = "Video playback failed. Check that the source is a supported H.264 MP4, then refresh the lesson link.";
   });
   let lastSavedAt = 0;
   const saveProgress = () => {
@@ -1391,7 +1413,11 @@ function openPasswordChange() {
 async function beginMfaEnrollment() {
   const mfa = supabaseClient.client.auth.mfa;
   if (!mfa?.enroll) throw new Error("Two-factor authentication is not supported by the current account service.");
-  const { data, error } = await mfa.enroll({ factorType: "totp", friendlyName: "Skill Up Hub learner account" });
+  const { data, error } = await mfa.enroll({
+    factorType: "totp",
+    friendlyName: "Skill Up Hub learner account",
+    issuer: "Skill Up Hub"
+  });
   if (error) throw error;
   securityCenter.pendingFactor = { id: data.id, secret: data.totp?.secret, qrCode: data.totp?.qr_code };
   const qrCode = String(data.totp?.qr_code || "");
@@ -1628,6 +1654,9 @@ learnerContent.addEventListener("click", (event) => {
   if (category) { courseCategory = category.dataset.category; renderLearnerView(); return; }
   const actionElement = event.target.closest("[data-action]");
   if (actionElement) handleLearnerAction(actionElement.dataset.action, actionElement.dataset.id, actionElement);
+});
+learnerContent.addEventListener("contextmenu", (event) => {
+  if (event.target instanceof HTMLVideoElement) event.preventDefault();
 });
 learnerContent.addEventListener("toggle", (event) => {
   const details = event.target.closest("[data-course-material-preview]");

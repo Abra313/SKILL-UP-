@@ -94,7 +94,7 @@ The admin dashboard connects Dropbox using OAuth authorization-code flow with of
 https://dhwntrdxhtueqqteuemg.supabase.co/functions/v1/dropbox-oauth-callback
 ```
 
-Every top-level folder under the configured content root is discovered during synchronization and becomes a published course. New courses are created with stable IDs; a folder matching an existing course title reuses that course. Only Dropbox-managed courses are shown in the admin and learner catalogs; older manually created courses are retained in storage but hidden. Keep only course folders under the content root, since every folder there is treated as a course. Supported videos and learning files are published automatically during sync. Videos may be stored directly in each course folder or in module subfolders. Supported video formats include MP4, MOV, WebM, M4V, and OGV; the sync also recognizes supported PDF, office document, and ZIP files.
+Every top-level folder under the configured content root is discovered during synchronization and becomes a published course. New courses are created with stable IDs; a folder matching an existing course title reuses that course. Only Dropbox-managed courses are shown in the admin and learner catalogs; older manually created courses are retained in storage but hidden. Keep only course folders under the content root, since every folder there is treated as a course. Supported videos and learning files are published automatically during sync. Videos may be stored directly in each course folder or in module subfolders. Supported video formats include MP4, MOV, WebM, M4V, and OGV; the sync also recognizes supported PDF, office document, and ZIP files. For reliable browser playback, encode videos as H.264 MP4 with AAC audio; a supported file extension alone does not guarantee codec support.
 
 Apply the pending migrations using the setup instructions above, then deploy the Dropbox functions:
 
@@ -117,7 +117,7 @@ The migration `20261126100000_remove_dropbox_integration.sql` is intentionally a
 
 ## 7. Course payments
 
-Paystack checkout is verified by the `course-payments` Edge Function. Configure `PAYSTACK_SECRET_KEY` in **Supabase Dashboard → Project Settings → Edge Functions → Secrets**; never put it in `.env`, browser configuration, or frontend code. New payments are charged in USD at $5,000 per course or $25,000 for all-course access; the Paystack account must be enabled to accept USD. Historical NGN payment records remain unchanged. The referral commission rate is 20%, and referral balances and withdrawals remain in NGN. USD purchases by referred learners are converted using the public daily USD/NGN rate from open.er-api.com; the verified rate is stored with the payment so retries use the same conversion. Paystack must verify the transaction before access or referral commission is granted.
+Paystack checkout is verified by the `course-payments` Edge Function. Configure `PAYSTACK_SECRET_KEY` in **Supabase Dashboard → Project Settings → Edge Functions → Secrets**; never put it in `.env`, browser configuration, or frontend code. New payments are charged in NGN at ₦5,000 per course or ₦25,000 for all-course access. Historical USD payment records remain unchanged and continue to be shown in their original currency. The referral commission rate is 20%, and referral balances and withdrawals remain in NGN. A pending historical USD purchase may still require the saved USD/NGN rate for referral conversion. Paystack must verify the transaction before access or referral commission is granted.
 
 Deploy the payment verifier after changing it:
 
@@ -132,3 +132,4 @@ Troubleshooting:
 - **PDF preview says “Object not found”:** apply the lesson-media and course-material migrations so the private bucket and access policy exist, then re-upload the PDF if it was uploaded to a different project or before the bucket was configured. Dropbox materials other than the first free video require course or bundle access.
 - **Authenticator code is rejected:** use the current 6-digit code for this account's Skill Up Hub entry; enable automatic date/time on the phone and try a fresh code.
 - **Course material upload or preview fails:** confirm the `course-videos` bucket migration is applied and the file is within the configured type and size limits. Large file uploads depend on the administrator's network connection.
+- **A lesson plays audio without video or will not start:** re-encode the source as H.264 MP4 with AAC audio, sync the Dropbox course again, and retry the lesson.

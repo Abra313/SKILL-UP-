@@ -10,7 +10,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="styles.css?v=7">
+    <link rel="stylesheet" href="styles.css?v=8">
   </head>
   <body>
     <header class="site-header">
@@ -60,7 +60,7 @@
           </div>
           <div class="hero-visual">
             <div class="hero-photo">
-              <img src="https://images.unsplash.com/photo-1521737711867-e3b97375f902?auto=format&fit=crop&w=1100&q=85" alt="Young professionals collaborating around a laptop">
+              <img src="assets/hero-collaboration.jpg" alt="Young professionals collaborating around a laptop" fetchpriority="high" decoding="async">
               <div class="photo-shade"></div>
               <div class="visual-caption">
                 <span class="caption-icon" aria-hidden="true">↗</span>
@@ -344,7 +344,6 @@
         <div class="footer-brand">
           <a class="brand footer-logo" href="#home" aria-label="Skill Up Hub home"><img src="assets/skill-up-logo.png" alt="Skill Up"><span class="brand-hub-label">HUB</span></a>
           <p>Empowering people with digital skills, mentorship and career opportunities.</p>
-          <div class="social-links"><a href="#contact" aria-label="Instagram">ig</a><a href="#contact" aria-label="LinkedIn">in</a><a href="#contact" aria-label="X">x</a></div>
         </div>
         <div class="footer-links"><h3>Explore</h3><a href="#home">Home</a><a href="#about">About Us</a><a href="#courses">Courses</a><a href="#mentorship">Mentorship</a></div>
         <div class="footer-links"><h3>Keep growing</h3><a href="#careers">Career Support</a><a href="#how-it-works">How it works</a><a href="#contact">Referral Programme</a><a href="#faq">FAQs</a></div>
@@ -357,12 +356,12 @@
         <div><p class="eyebrow">WELCOME TO SKILL UP HUB</p><h2 id="welcome-video-title">Watch our welcome video</h2></div>
         <form method="dialog"><button class="welcome-video-close" aria-label="Close welcome video">×</button></form>
       </div>
-      <video class="welcome-video" autoplay playsinline preload="metadata" tabindex="0" aria-label="Welcome to Skill Up Hub video">
+      <video class="welcome-video" autoplay controls playsinline preload="auto" aria-label="Welcome to Skill Up Hub video">
         <source src="assets/welcome-video.mp4" type="video/mp4">
         Your browser does not support video playback.
       </video>
       <div class="welcome-video-audio-prompt" id="welcome-video-audio-prompt" hidden>
-        <p id="welcome-video-audio-status" role="status">The video is playing muted. Click or tap the video to turn sound on.</p>
+        <p id="welcome-video-audio-status" role="status">Autoplay with sound was blocked by your browser. Use the player controls to turn sound on.</p>
       </div>
       <div class="welcome-video-footer"><p>Get a quick introduction to your learning journey.</p><form method="dialog"><button class="button button-dark" value="continue">Continue to website</button></form></div>
     </dialog>
@@ -377,6 +376,6 @@
     <script src="course-utils.js?v=4"></script>
     <script src="public-courses.js?v=3"></script>
     <script src="public-content.js?v=2"></script>
-    <script src="script.js?v=3"></script>
+    <script src="script.js?v=4"></script>
   </body>
 </html>

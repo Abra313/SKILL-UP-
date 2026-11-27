@@ -316,9 +316,6 @@ h1, h2, h3 { font-family: var(--font-display); }
 .footer-logo { display: inline-flex; }
 .footer-logo img { width: 113px; }
 .footer-brand p { max-width: 240px; margin: 16px 0; color: #a8bcb5; font-size: 13px; line-height: 1.7; }
-.social-links { display: flex; gap: 8px; }
-.social-links a { display: grid; width: 27px; height: 27px; place-items: center; border: 1px solid rgba(255,255,255,.22); border-radius: 50%; color: #d9e4de; font-size: 12px; font-weight: 700; }
-.social-links a:hover { border-color: var(--lime); color: var(--lime); }
 .footer-links { display: flex; flex-direction: column; align-items: flex-start; gap: 12px; }
 .footer-links h3 { margin: 5px 0 4px; color: white; font-size: 13px; }
 .footer-links a { color: #a8bcb5; font-size: 12px; transition: color .2s ease; }
@@ -361,8 +358,6 @@ h1, h2, h3 { font-family: var(--font-display); }
 .floating-course:hover { transform: translateY(-4px); box-shadow: 0 18px 48px rgba(0,0,0,.2); }
 .faq-item summary { transition: color .2s ease; }
 .faq-item summary:hover { color: #078b7b; }
-.social-links a { transition: transform .2s ease, border-color .2s ease, color .2s ease; }
-.social-links a:hover { transform: translateY(-2px); }
 .final-cta { background: linear-gradient(125deg, #10383a, #145248, #123b50, #10383a); background-size: 260% 260%; animation: gradient-drift 20s ease infinite; }
 
 .js-enabled .reveal { opacity: 0; transform: translateY(22px); transition: opacity .65s ease, transform .65s cubic-bezier(.2,.7,.2,1); }
