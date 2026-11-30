@@ -182,11 +182,18 @@ async function readData(source, learnerWorkspaces) {
   const courseAccessRecords = courseAccessResult.data || [];
   const bundleAccessRecords = bundleAccessResult.data || [];
   const coursePaymentRecords = coursePaymentsResult.data || [];
+  loaded.students = loaded.students.filter((student) => student.source !== "supabase");
+  const learnerAccountIds = new Set(accounts
+    .filter((account) => ["learner", "user"].includes(account?.role) && account.id)
+    .map((account) => account.id));
+  loaded.payments = loaded.payments.filter((payment) => !payment.userId || learnerAccountIds.has(payment.userId));
   const courseById = new Map(loaded.courses.map((course) => [course.id, course]));
   const courseProgressTotals = new Map();
   const learnerSessions = [];
   const learnerReviews = [];
-  const learnerRequests = new Map((loaded.enrollmentRequests || []).map((request) => [request.id, request]));
+  const learnerRequests = new Map((loaded.enrollmentRequests || [])
+    .filter((request) => !request.user_id || learnerAccountIds.has(request.user_id))
+    .map((request) => [request.id, request]));
 
   for (const account of accounts.filter((item) => ["learner", "user"].includes(item?.role) && item.id && item.email)) {
     const userId = account.id;
@@ -907,7 +914,7 @@ function renderStudents() {
   const search = activeFilters.search.toLowerCase();
   const filtered = state.students.filter((student) => (`${student.name} ${student.email} ${student.id}`).toLowerCase().includes(search)
     && (activeFilters.status === "All" || student.status === activeFilters.status));
-  const rows = filtered.map((student) => `<tr><td><div class="cell-primary">${avatar(student.name)}<span><strong>${escapeHTML(student.name)}</strong><small>${student.source === "supabase" ? "Registered account" : "Sample record"}</small></span></div></td><td>${escapeHTML(student.email)}</td><td>${dateLabel(student.joined)}</td><td>${student.courses.length}</td><td><strong>${student.progress}%</strong></td><td>${statusBadge(student.status)}</td><td><button class="text-button" data-action="student-details" data-id="${escapeHTML(student.id)}">Profile</button></td></tr>`).join("");
+  const rows = filtered.map((student) => `<tr><td><div class="cell-primary">${avatar(student.name)}<span><strong>${escapeHTML(student.name)}</strong><small>${student.source === "supabase" ? "Registered account" : "Sample record"}</small></span></div></td><td>${escapeHTML(student.email)}</td><td>${dateLabel(student.joined)}</td><td>${student.courses.length}</td><td><strong>${student.progress}%</strong></td><td>${statusBadge(student.status)}</td><td><div class="table-actions"><button class="text-button" data-action="student-details" data-id="${escapeHTML(student.id)}">Profile</button>${student.source === "supabase" ? `<button class="text-button danger" data-action="delete-learner" data-id="${escapeHTML(student.id)}">Delete account</button>` : ""}</div></td></tr>`).join("");
   const toolbar = `<div class="toolbar-left"><div class="search-field"><input type="search" data-filter="search" placeholder="Search students…" value="${escapeHTML(activeFilters.search)}" aria-label="Search students"></div><select class="field-control" data-filter="status" aria-label="Filter student status"><option>All</option><option${activeFilters.status === "Registered" ? " selected" : ""}>Registered</option></select></div><div class="toolbar-right"><button class="button button-soft button-small" data-action="export-students">↓ Export CSV</button></div>`;
   return `${heading("Student management", "Review registered accounts, enrollment records and saved progress.", `<span class="button button-soft">${state.students.length} records</span>`)}
     <div class="summary-cards"><div class="summary-card"><span>Learner profiles</span><strong>${state.students.length}</strong><small>Accounts and learner records</small></div><div class="summary-card"><span>Enrolled learners</span><strong>${state.students.filter((student) => student.courses.length > 0).length}</strong><small>At least one approved enrollment</small></div><div class="summary-card"><span>Average learning progress</span><strong>${state.students.length ? Math.round(state.students.reduce((sum, student) => sum + student.progress, 0) / state.students.length) : 0}%</strong><small>Calculated from learner records</small></div></div>
@@ -1643,6 +1650,33 @@ async function handleAction(action, id) {
       }
       break;
     case "student-details": if (student) studentDetails(student); break;
+    case "delete-learner":
+      if (!student || student.source !== "supabase") {
+        notify("Only registered learner accounts can be deleted.", "error");
+        break;
+      }
+      if (!confirmAction(`Permanently delete ${student.name || student.email}'s learner account? This cannot be undone and removes the account's saved data.`)) break;
+      try {
+        await supabaseClient.deleteLearnerAccount(student.id);
+        state.students = state.students.filter((item) => item.id !== student.id);
+        persistedState = JSON.parse(JSON.stringify(state));
+        render();
+        try {
+          const [remoteAdmin, learnerWorkspaces] = await Promise.all([
+            supabaseClient.loadWorkspace("admin"),
+            supabaseClient.loadLearnerWorkspaces()
+          ]);
+          state = await readData(remoteAdmin || initialState(), learnerWorkspaces);
+          persistedState = JSON.parse(JSON.stringify(state));
+          render();
+          notify(`Learner account for ${student.email} deleted.`);
+        } catch (refreshError) {
+          notify(`Learner account deleted, but the dashboard could not refresh: ${refreshError.message}`, "error");
+        }
+      } catch (error) {
+        notify(`Could not delete learner account: ${error.message}`, "error");
+      }
+      break;
     case "refund-payment":
       if (payment && confirmAction(`Mark this payment as refunded? This revokes ${payment.plan === "bundle" ? "all-course" : "course"} access but does not process a Paystack refund.`)) {
         const saved = commit(() => {

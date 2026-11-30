@@ -1,17 +1,18 @@
 import { createClient } from "npm:@supabase/supabase-js@2";
+import { corsHeaders } from "../_shared/cors.ts";
+import {
+  enforceUserRateLimit,
+  HttpError,
+} from "../_shared/dropbox-api.ts";
 
 type PaymentServiceClient = ReturnType<typeof createClient<any>>;
 
-const corsHeaders = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "authorization, apikey, content-type, x-client-info",
-  "Access-Control-Allow-Methods": "POST, OPTIONS"
-};
 const COURSE_PRICE_NGN = 5000;
 const COURSE_PRICE_KOBO = COURSE_PRICE_NGN * 100;
 const BUNDLE_PRICE_NGN = 25000;
 const BUNDLE_PRICE_KOBO = BUNDLE_PRICE_NGN * 100;
 const USD_TO_NGN_RATE_URL = "https://open.er-api.com/v6/latest/USD";
+const SKILLUPHUB_ORIGIN = "https://www.skilluphub.online";
 
 function respond(body: Record<string, unknown>, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -92,7 +93,11 @@ async function saveVerifiedPurchase(
 }
 
 Deno.serve(async (request) => {
-  if (request.method === "OPTIONS") return new Response("ok", { headers: corsHeaders });
+  if (request.method === "OPTIONS") {
+    return new Response("ok", {
+      headers: { ...corsHeaders, "Access-Control-Allow-Methods": "POST, OPTIONS" }
+    });
+  }
   if (request.method !== "POST") return respond({ error: "Method not allowed." }, 405);
 
   try {
@@ -120,6 +125,7 @@ Deno.serve(async (request) => {
     const serviceClient = createClient<any>(supabaseUrl, serviceRoleKey, {
       auth: { autoRefreshToken: false, persistSession: false }
     });
+    await enforceUserRateLimit(user.id, "course-payments");
     const { data: profile, error: profileError } = await serviceClient
       .from("profiles")
       .select("role")
@@ -209,18 +215,7 @@ Deno.serve(async (request) => {
         }
       }
 
-      const origin = request.headers.get("Origin");
-      const callbackUrl = typeof body.callbackUrl === "string" ? body.callbackUrl : "";
-      let callback: URL;
-      try {
-        callback = new URL(callbackUrl);
-      } catch {
-        return respond({ error: "The payment return URL is invalid." }, 400);
-      }
-      if (!origin || callback.origin !== origin || !/^https?:$/.test(callback.protocol) ||
-          !callback.pathname.endsWith("/student.html")) {
-        return respond({ error: "The payment return URL must point to this Skill Up Hub site." }, 400);
-      }
+      const callback = new URL("/student.html", SKILLUPHUB_ORIGIN);
       callback.searchParams.set("payment", plan);
       callback.searchParams.set("action", "verify");
 
@@ -504,6 +499,9 @@ Deno.serve(async (request) => {
     return respond({ error: "Unknown course payment action." }, 400);
   } catch (error) {
     console.error("Course payment request failed:", error);
-    return respond({ error: error instanceof Error ? error.message : "Course payment request failed." }, 500);
+    return respond(
+      { error: error instanceof Error ? error.message : "Course payment request failed." },
+      error instanceof HttpError ? error.status : 500,
+    );
   }
 });

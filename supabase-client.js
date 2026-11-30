@@ -382,8 +382,29 @@
     return data;
   }
 
-  async function initializeCoursePayment(courseId, callbackUrl) {
-    const data = await invokeCoursePayments({ action: "initialize", plan: "course", courseId, callbackUrl });
+  async function deleteLearnerAccount(userId) {
+    const { data, error } = await client.functions.invoke("admin-delete-learner", {
+      body: { userId }
+    });
+    if (error) {
+      let message = error.message || "The learner account could not be deleted.";
+      if (error.context?.clone) {
+        try {
+          const response = await error.context.clone().json();
+          if (typeof response?.error === "string") message = response.error;
+        } catch {
+          // Keep the function client error when the response is not JSON.
+        }
+      }
+      throw new Error(message);
+    }
+    if (!data || typeof data !== "object") throw new Error("The account service returned an invalid response.");
+    if (data.error) throw new Error(String(data.error));
+    if (data.deleted !== true) throw new Error("The account service did not confirm the deletion.");
+  }
+
+  async function initializeCoursePayment(courseId) {
+    const data = await invokeCoursePayments({ action: "initialize", plan: "course", courseId });
     let authorizationUrl;
     try {
       authorizationUrl = new URL(data.authorizationUrl);
@@ -398,8 +419,8 @@
     return { authorizationUrl: authorizationUrl.href, reference: data.reference };
   }
 
-  async function initializeBundlePayment(callbackUrl) {
-    const data = await invokeCoursePayments({ action: "initialize", plan: "bundle", callbackUrl });
+  async function initializeBundlePayment() {
+    const data = await invokeCoursePayments({ action: "initialize", plan: "bundle" });
     let authorizationUrl;
     try {
       authorizationUrl = new URL(data.authorizationUrl);
@@ -515,6 +536,7 @@
     initializeCoursePayment,
     initializeBundlePayment,
     verifyCoursePayment,
+    deleteLearnerAccount,
     syncDropboxContent,
     loadDropboxSyncStatus,
     startDropboxAuthorization,

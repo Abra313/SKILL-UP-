@@ -1,5 +1,6 @@
 import {
   authenticatedClient,
+  corsHeaders,
   dropboxAccessToken,
   dropboxApi,
   errorResponse,
@@ -17,9 +18,7 @@ Deno.serve(async (request) => {
   if (request.method === "OPTIONS") {
     return new Response("ok", {
       headers: {
-        "Access-Control-Allow-Origin": "*",
-        "Access-Control-Allow-Headers":
-          "authorization, apikey, content-type, x-client-info",
+        ...corsHeaders,
         "Access-Control-Allow-Methods": "POST, OPTIONS",
       },
     });

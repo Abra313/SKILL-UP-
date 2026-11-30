@@ -3,6 +3,7 @@ import {
   type SupabaseClient,
   type User,
 } from "npm:@supabase/supabase-js@2";
+import { corsHeaders } from "./cors.ts";
 
 declare const Deno: {
   env: {
@@ -10,12 +11,7 @@ declare const Deno: {
   };
 };
 
-export const corsHeaders = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers":
-    "authorization, apikey, content-type, x-client-info",
-  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-};
+export { corsHeaders } from "./cors.ts";
 
 export class HttpError extends Error {
   constructor(message: string, public readonly status: number) {
@@ -44,6 +40,30 @@ export function serviceClient(): SupabaseClient {
   });
 }
 
+export async function enforceUserRateLimit(
+  userId: string,
+  functionName: string,
+  maxRequests = 10,
+  windowSeconds = 60,
+) {
+  const { data, error } = await serviceClient().rpc(
+    "consume_edge_function_rate_limit",
+    {
+      p_function_name: functionName,
+      p_user_id: userId,
+      p_max_requests: maxRequests,
+      p_window_seconds: windowSeconds,
+    },
+  );
+  if (error) {
+    console.error("Could not verify Edge Function rate limit:", error.message);
+    throw new HttpError("Request limits are unavailable. Try again shortly.", 503);
+  }
+  if (data !== true) {
+    throw new HttpError("Too many requests. Wait one minute and try again.", 429);
+  }
+}
+
 export async function authenticatedClient(
   request: Request,
 ): Promise<{ client: SupabaseClient; user: User }> {
@@ -68,6 +88,12 @@ export async function authenticatedClient(
       401,
     );
   }
+  const functionName = new URL(request.url).pathname.split("/").filter(Boolean)
+    .pop();
+  if (!functionName) {
+    throw new HttpError("Could not determine the requested function.", 400);
+  }
+  await enforceUserRateLimit(data.user.id, functionName);
   return { client, user: data.user };
 }
 

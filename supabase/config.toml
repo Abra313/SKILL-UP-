@@ -3,6 +3,9 @@ project_id = "skill-up-hub"
 [functions.course-payments]
 verify_jwt = true
 
+[functions.admin-delete-learner]
+verify_jwt = true
+
 [functions.paystack-verify]
 enabled = true
 verify_jwt = false

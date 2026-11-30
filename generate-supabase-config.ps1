@@ -24,8 +24,8 @@ if (-not $url -or -not $publishableKey) {
 if ($url -notmatch '^https://[^/]+\.supabase\.co/?$') {
   throw "SUPABASE_URL must be an HTTPS Supabase project URL."
 }
-if ($publishableKey -match 'service_role|secret') {
-  throw "Do not use a Supabase service-role or secret key in browser configuration."
+if ($publishableKey -notmatch '^sb_publishable_[A-Za-z0-9_-]+$') {
+  throw "SUPABASE_PUBLISHABLE_KEY must be a Supabase publishable key. Never put a service-role or secret key in browser configuration."
 }
 
 $urlJson = ConvertTo-Json -InputObject $url.TrimEnd("/") -Compress

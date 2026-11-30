@@ -811,8 +811,6 @@ async function startCoursePayment(plan, courseId, element) {
     notify("Your all-course access is already active.");
     return;
   }
-  const callback = new URL(window.location.href);
-  ["payment", "action", "reference", "trxref"].forEach((key) => callback.searchParams.delete(key));
   const previousLabel = element?.textContent;
   if (element) {
     element.disabled = true;
@@ -820,8 +818,8 @@ async function startCoursePayment(plan, courseId, element) {
   }
   try {
     const checkout = plan === "bundle"
-      ? await supabaseClient.initializeBundlePayment(callback.href)
-      : await supabaseClient.initializeCoursePayment(courseId, callback.href);
+      ? await supabaseClient.initializeBundlePayment()
+      : await supabaseClient.initializeCoursePayment(courseId);
     window.location.assign(checkout.authorizationUrl);
   } catch (error) {
     notify(`Could not start checkout: ${error.message}`, "error");

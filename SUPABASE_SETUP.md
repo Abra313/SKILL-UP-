@@ -54,9 +54,33 @@ returning id, email, role;
 
 Confirm the returned row shows `admin`. To return the account to learner access, use `set role = 'learner'` with the same email filter. Only assign admin to accounts you control. Never put an admin password or privileged key in browser code.
 
+To let admins delete registered learner accounts from **Admin → Students**, deploy the server-side account deletion function:
+
+```powershell
+npx supabase functions deploy admin-delete-learner
+```
+
+The function verifies the signed-in user's admin role before deleting a learner from Supabase Auth. Deletion is permanent; database records linked to that account are removed according to their foreign-key rules. The service-role key remains in the Supabase function environment and is never exposed to the browser.
+
 ## 4. Run the site
 
 Deploy the static files to an HTTPS web host and open the deployed `index.html`. Supabase keeps the active sign-in session in tab-scoped session storage so it survives navigation between the site's pages; application data is fetched from and saved to Supabase.
+
+The Vercel deployment uses [`vercel.json`](./vercel.json) to set a Content Security Policy, frame/content-type protections, a strict referrer policy, HSTS, and the canonical site CORS origin (`https://www.skilluphub.online`). Redeploy the site for these response headers to take effect. Vercel's live response currently has no `X-Powered-By` header and reports only `Server: Vercel` without a version; that platform-managed server banner cannot be changed by this static site's configuration.
+
+Supabase Auth applies IP-based limits to sign-in, signup, verification, and recovery endpoints; review these in **Authentication → Rate Limits**. Supabase Edge Functions are hosted separately from Vercel, so Vercel Firewall rules do not limit those function requests. The [`edge_function_rate_limits` migration](./supabase/migrations/20261129100000_add_edge_function_rate_limits.sql) and shared Edge Function code enforce 10 calls per user per function per minute for user-authenticated Edge Functions. Apply database migrations before deploying updated functions. The limiter fails closed if its database function is missing or unavailable.
+
+After applying migrations, deploy the updated user-authenticated Edge Functions so the CORS and rate-limit changes take effect:
+
+```powershell
+npx supabase functions deploy admin-delete-learner
+npx supabase functions deploy course-payments
+npx supabase functions deploy dropbox-sync-content
+npx supabase functions deploy dropbox-list-lessons
+npx supabase functions deploy dropbox-sync-status
+npx supabase functions deploy dropbox-get-content-link
+npx supabase functions deploy dropbox-oauth-start
+```
 
 Copy `.env.example` to `.env` and set `SUPABASE_URL` and `SUPABASE_PUBLISHABLE_KEY`, then generate the browser configuration:
 
@@ -82,7 +106,7 @@ Apply the lesson-media migration to the linked Supabase project:
 powershell -ExecutionPolicy Bypass -File .\setup-supabase.ps1
 ```
 
-The migration recreates or updates the private bucket, limits accepted file types and sizes, restores the administrator upload/delete policy, and permits signed-in learners to read materials attached to any published course while preserving existing access grants for unpublished courses. The pending course-media retirement migration only removes its obsolete Storage policy; it no longer deletes course lesson references before this migration restores media access.
+The migration recreates or updates the private bucket, limits accepted file types and sizes, and restores the administrator upload/delete policy. Signed-in learners may read first-module materials for published courses as a free preview; materials in other modules require active course or bundle access. The forward migration [`20261130120000_restrict_course_material_previews.sql`](./supabase/migrations/20261130120000_restrict_course_material_previews.sql) enforces this rule in Storage, including when a learner requests a signed URL directly. Existing access grants remain valid for unpublished courses. The pending course-media retirement migration only removes its obsolete Storage policy; it no longer deletes course lesson references before this migration restores media access.
 
 The setup script applies pending migrations to the configured remote project. It may prompt for your Supabase access token or database password; enter credentials only in the terminal, never in the website or chat. If the CLI reports migration-history mismatches, stop and inspect the remote migration list before repairing migration history. Apply only migrations that are present in this checkout and have been reviewed. The course-access and payment tables are used for verified Paystack purchases.
 
@@ -119,7 +143,7 @@ The migration `20261126100000_remove_dropbox_integration.sql` is intentionally a
 
 Paystack checkout is verified by the `course-payments` Edge Function. Configure `PAYSTACK_SECRET_KEY` in **Supabase Dashboard → Project Settings → Edge Functions → Secrets**; never put it in `.env`, browser configuration, or frontend code. New payments are charged in NGN at ₦5,000 per course or ₦25,000 for all-course access. Historical USD payment records remain unchanged and continue to be shown in their original currency. The referral commission rate is 20%, and referral balances and withdrawals remain in NGN. A pending historical USD purchase may still require the saved USD/NGN rate for referral conversion. Paystack must verify the transaction before access or referral commission is granted.
 
-Deploy the payment verifier after changing it:
+The payment return URL is fixed server-side to `https://www.skilluphub.online/student.html`; the request cannot choose a callback origin or redirect destination. Deploy the payment verifier after changing it:
 
 ```powershell
 npx supabase functions deploy course-payments
