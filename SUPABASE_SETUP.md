@@ -149,7 +149,7 @@ The payment return URL is fixed server-side to `https://www.skilluphub.online/st
 npx supabase functions deploy course-payments
 ```
 
-Learners can save bank details in Referral programme and request any amount up to their available balance. Each request reserves the funds until an admin marks it paid or rejects it. Payments are manual bank transfers performed outside the app; do not mark a request paid until the transfer has completed. No minimum withdrawal applies.
+Learners can save bank details in Referral programme and request any amount up to their available balance. After submitting a withdrawal request, the confirmation message says it will be processed within 4-5 hours. Bank transfers are completed manually. No minimum withdrawal applies.
 
 Troubleshooting:
 
