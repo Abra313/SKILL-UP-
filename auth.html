@@ -55,6 +55,14 @@
             <button class="submit-button" type="submit"><span>Verify and continue</span><span aria-hidden="true">↗</span></button>
             <button class="auth-tab" id="mfa-cancel" type="button">Cancel and sign out</button>
           </form>
+          <form id="email-confirmation-form" hidden>
+            <p class="field-help">Open the confirmation link sent to your email address to activate your account. You can request a new link below.</p>
+            <div class="form-field">
+              <label for="confirmation-email">Email address</label>
+              <input id="confirmation-email" name="email" type="email" autocomplete="email" required placeholder="you@example.com">
+            </div>
+            <button class="submit-button" id="resend-confirmation-link" type="submit"><span>Resend confirmation link</span><span aria-hidden="true">↗</span></button>
+          </form>
           <p class="auth-switch" id="auth-switch">New to Skill Up Hub? <button type="button" data-set-mode="register">Create an account</button></p>
         </div>
         <aside class="auth-aside">
@@ -81,6 +89,6 @@
     <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
     <script src="supabase-config.js"></script>
     <script src="supabase-client.js?v=8"></script>
-    <script src="auth.js?v=8"></script>
+    <script src="auth.js?v=9"></script>
   </body>
 </html>

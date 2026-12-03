@@ -35,7 +35,30 @@ In **Authentication → URL Configuration**, set the Site URL to the deployed HT
 https://your-deployed-domain.example/**
 ```
 
-In **Authentication → Providers → Email**, enable email/password sign-in. Email confirmation can remain enabled; new users will be asked to confirm their email before their first sign-in.
+In **Authentication → Providers → Email**, enable email/password sign-in and require email confirmation. New users must open the confirmation link before they can sign in. The auth page lets unverified users request a replacement link.
+
+### Send confirmation links with Resend
+
+1. In Resend, add and verify the domain you will send from, then create an API key with permission to send email.
+2. In **Supabase Dashboard → Project Settings → Auth → SMTP Settings** (or **Authentication → SMTP Settings**, depending on the dashboard layout), enable custom SMTP and enter:
+   - Host: `smtp.resend.com`
+   - Port: `465` (SSL)
+   - Username: `resend`
+   - Password: your Resend API key
+   - Sender email: an address on your verified Resend domain
+   - Sender name: `Skill Up Hub`
+3. In **Authentication → Email Templates → Confirm signup**, use `{{ .ConfirmationURL }}` so the email contains a link that confirms the account. For example:
+
+   ```html
+   <h2>Confirm your Skill Up Hub email</h2>
+   <p>Follow this link to confirm your email address and finish signing up:</p>
+   <p><a href="{{ .ConfirmationURL }}">Confirm email address</a></p>
+   <p>If you did not create an account, you can ignore this email.</p>
+   ```
+
+The browser uses Supabase Auth's `signUp` and `resend` methods; Supabase generates and validates confirmation links, then sends the messages through Resend's SMTP service. The Resend API key belongs only in Supabase's SMTP password setting. Do not add it to `.env`, browser code, or the repository. No Resend package or server-side key is needed in this static site.
+
+The site sets the confirmation redirect to `auth.html?mode=confirmed` when it is served over HTTP or HTTPS. For local testing, serve the site from a local web server (for example, `http://localhost:5500`) and allow that local origin and callback path in **Authentication → URL Configuration → Redirect URLs** (for example, `http://localhost:5500/**`). A page opened directly as `file://` cannot be used as an email redirect; in that case Supabase redirects to the configured Site URL instead.
 
 Learner settings and the admin dashboard's **Security & Privacy** page use Auth for password changes, password recovery and TOTP two-factor authentication. Configure the Authenticator Assurance Level and TOTP factor settings in **Authentication → Multi-Factor Authentication**. The privacy migration creates the preference and request tables with row-level security and enables their Realtime updates. Admins review learner requests from the combined **Security & Privacy** page. Apply the migration before using privacy settings or requests.
 

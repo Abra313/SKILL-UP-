@@ -1,0 +1,16 @@
+{
+	"version": "2.0.0",
+	"tasks": [
+		{
+			"label": "Check production deploy route",
+			"type": "shell",
+			"command": "cmd.exe",
+			"args": [
+				"/c",
+				"git remote -v && git branch --show-current && git status --short --branch"
+			],
+			"isBackground": false,
+			"problemMatcher": []
+		}
+	]
+}
