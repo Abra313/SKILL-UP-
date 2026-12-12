@@ -21,13 +21,9 @@
   const mfaChallenge = document.querySelector("#mfa-challenge");
   const mfaCode = document.querySelector("#mfa-code");
   const mfaCancel = document.querySelector("#mfa-cancel");
-  const emailConfirmationForm = document.querySelector("#email-confirmation-form");
-  const confirmationEmail = document.querySelector("#confirmation-email");
-  const resendConfirmationButton = document.querySelector("#resend-confirmation-link");
   let mode = new URLSearchParams(location.search).get("mode") || "login";
   const referralCode = (new URLSearchParams(location.search).get("ref") || "").trim().toUpperCase();
-  if (!["login", "register", "mfa", "reset", "recovery", "confirm", "confirmed"].includes(mode)) mode = "login";
-  confirmationEmail.value = mode === "confirm" ? sessionStorage.getItem("skillUpPendingConfirmationEmail") || "" : "";
+  if (!["login", "register", "mfa", "reset", "recovery"].includes(mode)) mode = "login";
 
   function showMessage(text, isError = false, setupRequired = false) {
     messageText.textContent = text;
@@ -60,11 +56,6 @@
     return { message: error?.message || "Could not complete sign-in. Please try again.", setupRequired: false };
   }
 
-  function getConfirmationRedirectTo() {
-    if (location.protocol !== "http:" && location.protocol !== "https:") return null;
-    return new URL("auth.html?mode=confirmed", window.location.href).href;
-  }
-
   if (!window.skillUpSupabase) {
     showMessage(window.skillUpSupabaseError || "The account service could not be loaded. Check your connection and configuration.", true);
     form.querySelectorAll("input, button").forEach((control) => { control.disabled = true; });
@@ -81,15 +72,12 @@
 
   function setMode(nextMode) {
     mode = nextMode;
-    if (mode !== "confirm" && mode !== "confirmed") sessionStorage.removeItem("skillUpPendingConfirmationEmail");
     const registering = mode === "register";
     const requestingRecovery = mode === "reset";
     const recovering = mode === "recovery";
-    const confirmingEmail = mode === "confirm";
     mfaChallenge.hidden = true;
-    emailConfirmationForm.hidden = !confirmingEmail;
-    form.hidden = confirmingEmail;
-    document.querySelector("#auth-tabs").hidden = requestingRecovery || recovering || confirmingEmail;
+    form.hidden = false;
+    document.querySelector("#auth-tabs").hidden = requestingRecovery || recovering;
     switchMessage.hidden = false;
     nameField.hidden = !registering;
     passwordInput.closest(".form-field").hidden = requestingRecovery;
@@ -101,16 +89,14 @@
     confirmInput.required = registering || recovering;
     passwordInput.autocomplete = registering || recovering ? "new-password" : "current-password";
     confirmField.querySelector("label").textContent = recovering ? "Confirm new password" : "Confirm password";
-    heading.textContent = confirmingEmail ? "Confirm your email" : recovering ? "Choose a new password" : requestingRecovery ? "Reset your password" : registering ? "Create your account" : "Welcome back";
-    description.textContent = confirmingEmail ? "Open the confirmation link in your inbox to activate your account." : recovering ? "Set a new password for your Skill Up Hub account." : requestingRecovery ? "We’ll email you a secure link to choose a new password." : registering ? "Register to start learning with Skill Up Hub." : "Sign in to continue to your Skill Up Hub workspace.";
+    heading.textContent = recovering ? "Choose a new password" : requestingRecovery ? "Reset your password" : registering ? "Create your account" : "Welcome back";
+    description.textContent = recovering ? "Set a new password for your Skill Up Hub account." : requestingRecovery ? "We’ll email you a secure link to choose a new password." : registering ? "Register to start learning with Skill Up Hub." : "Sign in to continue to your Skill Up Hub workspace.";
     submitButton.textContent = recovering ? "Update password" : requestingRecovery ? "Send recovery link" : registering ? "Create account" : "Log in";
     loginTab.classList.toggle("active", !registering);
     registerTab.classList.toggle("active", registering);
     loginTab.setAttribute("aria-selected", String(!registering));
     registerTab.setAttribute("aria-selected", String(registering));
-    switchMessage.innerHTML = confirmingEmail
-      ? 'Already confirmed? <button type="button" data-set-mode="login">Log in</button> · <button type="button" data-set-mode="register">Use another email</button>'
-      : recovering || requestingRecovery
+    switchMessage.innerHTML = recovering || requestingRecovery
       ? 'Remembered your password? <button type="button" data-set-mode="login">Return to sign in</button>'
       : registering
       ? 'Already have an account? <button type="button" data-set-mode="login">Log in</button>'
@@ -202,32 +188,6 @@
     }
   });
 
-  emailConfirmationForm.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    message.hidden = true;
-    if (!emailConfirmationForm.reportValidity()) return;
-
-    const email = confirmationEmail.value.trim().toLowerCase();
-    resendConfirmationButton.disabled = true;
-    resendConfirmationButton.setAttribute("aria-busy", "true");
-    try {
-      if (typeof client.auth.resend !== "function") {
-        throw new Error("Resending confirmation email is not available in the current account service.");
-      }
-      sessionStorage.setItem("skillUpPendingConfirmationEmail", email);
-      const emailRedirectTo = getConfirmationRedirectTo();
-      const options = emailRedirectTo ? { emailRedirectTo } : undefined;
-      const { error } = await client.auth.resend({ type: "signup", email, options });
-      if (error) throw error;
-      showMessage("If this address has an unconfirmed account, a confirmation link has been sent. Check your inbox and spam folder.");
-    } catch (error) {
-      showMessage(`Could not resend the confirmation link: ${error.message || "Please try again shortly."}`, true);
-    } finally {
-      resendConfirmationButton.disabled = false;
-      resendConfirmationButton.removeAttribute("aria-busy");
-    }
-  });
-
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     message.hidden = true;
@@ -269,12 +229,10 @@
           confirmInput.focus();
           return;
         }
-        const emailRedirectTo = getConfirmationRedirectTo();
         const { data, error } = await client.auth.signUp({
           email,
           password,
           options: {
-            ...(emailRedirectTo ? { emailRedirectTo } : {}),
             data: {
               full_name: name,
               ...(/^[A-Z0-9-]{4,64}$/.test(referralCode) ? { referral_code: referralCode } : {})
@@ -283,11 +241,9 @@
         });
         if (error) throw error;
         if (!data.session) {
-          confirmationEmail.value = email;
-          sessionStorage.setItem("skillUpPendingConfirmationEmail", email);
-          history.replaceState(null, "", "auth.html?mode=confirm");
-          setMode("confirm");
-          showMessage("If registration can proceed for this email, a confirmation link has been sent. Open it to finish creating your account.");
+          setMode("login");
+          history.replaceState(null, "", "auth.html?mode=login");
+          showMessage("Account created. You can now log in.");
           return;
         }
         await routeSession(data.user);
@@ -298,14 +254,6 @@
       if (error) throw error;
       await routeSession(data.user);
     } catch (error) {
-      if (mode === "login" && /email[_ ]not[_ ]confirmed/i.test(error?.message || "")) {
-        confirmationEmail.value = email;
-        sessionStorage.setItem("skillUpPendingConfirmationEmail", email);
-        history.replaceState(null, "", "auth.html?mode=confirm");
-        setMode("confirm");
-        showMessage("Confirm your email using the link in your inbox. You can request a new link below.");
-        return;
-      }
       const authError = getAuthError(error);
       showMessage(authError.message, true, authError.setupRequired);
     } finally {
@@ -323,22 +271,6 @@
     heading.textContent = "Verify your identity";
     description.textContent = "Complete two-factor authentication to continue.";
     beginMfaChallenge().catch((error) => showMessage(error.message || "Could not start two-factor verification.", true));
-  } else if (mode === "confirmed") {
-    const pendingEmail = sessionStorage.getItem("skillUpPendingConfirmationEmail") || "";
-    setMode("login");
-    emailInput.value = pendingEmail;
-    if (queryError) {
-      showMessage(queryError, true);
-    } else {
-      client.auth.getSession().then(({ data, error }) => {
-        if (error) throw error;
-        if (data.session?.user) {
-          showMessage("Email confirmed. Signing you in.");
-          return routeSession(data.session.user);
-        }
-        showMessage("Email confirmed. You can now log in.");
-      }).catch((error) => showMessage(error.message || "Could not finish email confirmation.", true));
-    }
   } else {
     setMode(mode);
     if (queryError) showMessage(queryError, true);

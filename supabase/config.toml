@@ -1,5 +1,8 @@
 project_id = "skill-up-hub"
 
+[auth.email]
+enable_confirmations = false
+
 [functions.course-payments]
 verify_jwt = true
 
